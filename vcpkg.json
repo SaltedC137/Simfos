@@ -1,0 +1,44 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "oled-simulator",
+  "version-string": "1.0.0",
+  "description": "High-performance C++ numerical solver for OLED device physics and molecular optoelectronic simulation.",
+  "homepage": "https://github.com/lbnlp/NERRE",
+  "license": "Apache-2.0",
+  "dependencies": [
+    {
+      "name": "eigen3",
+      "description": "High-performance SIMD-vectorized dense and sparse linear algebra solver"
+    },
+    {
+      "name": "onetbb",
+      "description": "Intel oneAPI Threading Building Blocks for scalable parallel numerical computing"
+    },
+    {
+      "name": "fmt",
+      "description": "Fast, safe, zero-overhead string formatting"
+    },
+    {
+      "name": "nlohmann-json",
+      "description": "Modern JSON serialization and parsing for literature extraction data pipelines"
+    }
+  ],
+  "default-features": [
+    "python",
+    "tests"
+  ],
+  "features": {
+    "python": {
+      "description": "Python C++ native extension bindings via pybind11",
+      "dependencies": [
+        "pybind11"
+      ]
+    },
+    "tests": {
+      "description": "Modern test framework via Catch2",
+      "dependencies": [
+        "catch2"
+      ]
+    }
+  }
+}
