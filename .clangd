@@ -1,0 +1,47 @@
+CompileFlags:
+  CompilationDatabase: build/cuda
+
+---
+If:
+  PathMatch: .*\.cu$
+CompileFlags:
+  Remove:
+    - -forward-unknown-to-host-compiler
+    - --options-file=*
+    - --options-file
+    - -arch=*
+    - -Xcompiler=*
+    - --expt-relaxed-constexpr
+    - -lineinfo
+    - -G
+    - -gencode=*
+    - --generate-code=*
+    - -x
+    - cu
+  Add:
+    - -xcuda
+    - --cuda-host-only
+    - -nocudainc
+    - -nocudalib
+    - --cuda-gpu-arch=sm_89
+    - -Wno-unknown-cuda-version
+    - -std=c++17
+    - -DOLED_SIM_HAS_CUDA=1
+    - -D__global__=__attribute__((global))
+    - -D__shared__=__attribute__((shared))
+    - -isystem
+    - /usr/include/c++/15
+    - -isystem
+    - /usr/include/c++/15/x86_64-redhat-linux
+    - -Iinclude
+    - -I.
+    - -isystem
+    - /usr/local/cuda/targets/x86_64-linux/include
+    - -isystem
+    - /usr/local/cuda/targets/x86_64-linux/include/cccl
+    - -isystem
+    - /usr/include/eigen3
+    - -include
+    - cuda_runtime.h
+    - -include
+    - device_launch_parameters.h

@@ -1,7 +1,13 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stddef.h>
-#include <vector>
+
+#if defined(__clang__) && defined(__CUDA__)
+// Clang 21 IDE parsing shim for CUDA 13.2 (-nocudainc mode); invisible to nvcc.
+extern "C" unsigned __cudaPushCallConfiguration(dim3, dim3, size_t = 0,
+                                                cudaStream_t = nullptr);
+__attribute__((device)) void __syncthreads();
+#endif
 
 #include "base/memory.hpp"
 #include "linalg/blocktridiagonal.hpp"
