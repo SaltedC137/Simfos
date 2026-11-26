@@ -209,7 +209,7 @@ inversion_result parameter_inverter::invert(
     simplex[0].f = evaluate_candidate(seed);
     for (int d = 0; d < k_dim; ++d) {
       const auto du = static_cast<std::size_t>(d);
-      param_vec  v  = seed;
+      param_vec v   = seed;
       v[du] += step[du];
       v                  = clamp_params(v, inv_cfg);
       simplex[du + 1U].x = v;

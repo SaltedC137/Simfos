@@ -404,60 +404,41 @@ int oled_sim_cuda_tmm_spectrum(
   if (num_layers <= 0 || num_layers > k_max_opt_layers || num_lambda <= 0) {
     return -1;
   }
-  double *d_th = nullptr, *d_nr = nullptr, *d_ki = nullptr, *d_lam = nullptr;
-  double *d_pur = nullptr, *d_air = nullptr, *d_sub = nullptr;
-  double *d_wg = nullptr, *d_spp = nullptr;
+  const size_t n_lay       = static_cast<size_t>(num_layers);
+  const size_t n_lam       = static_cast<size_t>(num_lambda);
+  const size_t total_elems = 3U * n_lay + 6U * n_lam;
+  const size_t lbytes      = n_lay * sizeof(double);
+  const size_t wbytes      = n_lam * sizeof(double);
 
-  const size_t lbytes = static_cast<size_t>(num_layers) * sizeof(double);
-  const size_t wbytes = static_cast<size_t>(num_lambda) * sizeof(double);
-
-  auto cleanup        = [&]() {
-    if (d_th) {
-      cudaFree(d_th);
-    }
-    if (d_nr) {
-      cudaFree(d_nr);
-    }
-    if (d_ki) {
-      cudaFree(d_ki);
-    }
-    if (d_lam) {
-      cudaFree(d_lam);
-    }
-    if (d_pur) {
-      cudaFree(d_pur);
-    }
-    if (d_air) {
-      cudaFree(d_air);
-    }
-    if (d_sub) {
-      cudaFree(d_sub);
-    }
-    if (d_wg) {
-      cudaFree(d_wg);
-    }
-    if (d_spp) {
-      cudaFree(d_spp);
+  double *d_arena          = nullptr;
+  if (cudaMalloc(&d_arena, total_elems * sizeof(double)) != cudaSuccess) {
+    return -2;
+  }
+  auto cleanup = [&]() {
+    if (d_arena) {
+      cudaFree(d_arena);
     }
   };
 
-  if (cudaMalloc(&d_th, lbytes) != cudaSuccess ||
-      cudaMalloc(&d_nr, lbytes) != cudaSuccess ||
-      cudaMalloc(&d_ki, lbytes) != cudaSuccess ||
-      cudaMalloc(&d_lam, wbytes) != cudaSuccess ||
-      cudaMalloc(&d_pur, wbytes) != cudaSuccess ||
-      cudaMalloc(&d_air, wbytes) != cudaSuccess ||
-      cudaMalloc(&d_sub, wbytes) != cudaSuccess ||
-      cudaMalloc(&d_wg, wbytes) != cudaSuccess ||
-      cudaMalloc(&d_spp, wbytes) != cudaSuccess) {
+  double *d_th  = d_arena;
+  double *d_nr  = d_th + n_lay;
+  double *d_ki  = d_nr + n_lay;
+  double *d_lam = d_ki + n_lay;
+  double *d_pur = d_lam + n_lam;
+  double *d_air = d_pur + n_lam;
+  double *d_sub = d_air + n_lam;
+  double *d_wg  = d_sub + n_lam;
+  double *d_spp = d_wg + n_lam;
+
+  if (cudaMemcpy(d_th, thickness_nm, lbytes, cudaMemcpyHostToDevice) !=
+          cudaSuccess ||
+      cudaMemcpy(d_nr, n_real, lbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(d_ki, k_imag, lbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(d_lam, lambda_nm, wbytes, cudaMemcpyHostToDevice) !=
+          cudaSuccess) {
     cleanup();
     return -2;
   }
-
-  cudaMemcpy(d_th, thickness_nm, lbytes, cudaMemcpyHostToDevice);
-  cudaMemcpy(d_nr, n_real, lbytes, cudaMemcpyHostToDevice);
-  cudaMemcpy(d_ki, k_imag, lbytes, cudaMemcpyHostToDevice);
-  cudaMemcpy(d_lam, lambda_nm, wbytes, cudaMemcpyHostToDevice);
 
   const int threads = 64;
   const int blocks  = (num_lambda + threads - 1) / threads;
@@ -471,11 +452,18 @@ int oled_sim_cuda_tmm_spectrum(
     return -3;
   }
 
-  cudaMemcpy(out_purcell, d_pur, wbytes, cudaMemcpyDeviceToHost);
-  cudaMemcpy(out_air, d_air, wbytes, cudaMemcpyDeviceToHost);
-  cudaMemcpy(out_sub, d_sub, wbytes, cudaMemcpyDeviceToHost);
-  cudaMemcpy(out_wg, d_wg, wbytes, cudaMemcpyDeviceToHost);
-  cudaMemcpy(out_spp, d_spp, wbytes, cudaMemcpyDeviceToHost);
+  if (cudaMemcpy(out_purcell, d_pur, wbytes, cudaMemcpyDeviceToHost) !=
+          cudaSuccess ||
+      cudaMemcpy(out_air, d_air, wbytes, cudaMemcpyDeviceToHost) !=
+          cudaSuccess ||
+      cudaMemcpy(out_sub, d_sub, wbytes, cudaMemcpyDeviceToHost) !=
+          cudaSuccess ||
+      cudaMemcpy(out_wg, d_wg, wbytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+      cudaMemcpy(out_spp, d_spp, wbytes, cudaMemcpyDeviceToHost) !=
+          cudaSuccess) {
+    cleanup();
+    return -3;
+  }
   cleanup();
   return 0;
 }
@@ -490,58 +478,46 @@ int oled_sim_cuda_batch_block_thomas(int batch_size, int n_cells,
   }
   const size_t total_blocks =
       static_cast<size_t>(batch_size) * static_cast<size_t>(n_cells);
-  const size_t mbytes = total_blocks * 9U * sizeof(double);
-  const size_t vbytes = total_blocks * 3U * sizeof(double);
+  const size_t m_elems     = total_blocks * 9U;
+  const size_t v_elems     = total_blocks * 3U;
+  const size_t mbytes      = m_elems * sizeof(double);
+  const size_t vbytes      = v_elems * sizeof(double);
+  const size_t total_bytes = (4U * m_elems + 3U * v_elems) * sizeof(double) +
+                             sizeof(double); // trailing aligned slot for int
 
-  double *d_lo = nullptr, *d_di = nullptr, *d_up = nullptr, *d_rhs = nullptr;
-  double *d_cp = nullptr, *d_dp = nullptr, *d_sol = nullptr;
-  int *d_err   = nullptr;
-
+  char *d_arena = nullptr;
+  if (cudaMalloc(&d_arena, total_bytes) != cudaSuccess) {
+    return -2;
+  }
   auto cleanup = [&]() {
-    if (d_lo) {
-      cudaFree(d_lo);
-    }
-    if (d_di) {
-      cudaFree(d_di);
-    }
-    if (d_up) {
-      cudaFree(d_up);
-    }
-    if (d_rhs) {
-      cudaFree(d_rhs);
-    }
-    if (d_cp) {
-      cudaFree(d_cp);
-    }
-    if (d_dp) {
-      cudaFree(d_dp);
-    }
-    if (d_sol) {
-      cudaFree(d_sol);
-    }
-    if (d_err) {
-      cudaFree(d_err);
+    if (d_arena) {
+      cudaFree(d_arena);
     }
   };
 
-  if (cudaMalloc(&d_lo, mbytes) != cudaSuccess ||
-      cudaMalloc(&d_di, mbytes) != cudaSuccess ||
-      cudaMalloc(&d_up, mbytes) != cudaSuccess ||
-      cudaMalloc(&d_rhs, vbytes) != cudaSuccess ||
-      cudaMalloc(&d_cp, mbytes) != cudaSuccess ||
-      cudaMalloc(&d_dp, vbytes) != cudaSuccess ||
-      cudaMalloc(&d_sol, vbytes) != cudaSuccess ||
-      cudaMalloc(&d_err, sizeof(int)) != cudaSuccess) {
+  auto *d_base   = reinterpret_cast<double *>(d_arena);
+  double *d_lo   = d_base;
+  double *d_di   = d_lo + m_elems;
+  double *d_up   = d_di + m_elems;
+  double *d_cp   = d_up + m_elems;
+  double *d_rhs  = d_cp + m_elems;
+  double *d_dp   = d_rhs + v_elems;
+  double *d_sol  = d_dp + v_elems;
+  int *d_err     = reinterpret_cast<int *>(d_sol + v_elems);
+
+  const int zero = 0;
+  if (cudaMemcpy(d_lo, lower_3x3, mbytes, cudaMemcpyHostToDevice) !=
+          cudaSuccess ||
+      cudaMemcpy(d_di, diag_3x3, mbytes, cudaMemcpyHostToDevice) !=
+          cudaSuccess ||
+      cudaMemcpy(d_up, upper_3x3, mbytes, cudaMemcpyHostToDevice) !=
+          cudaSuccess ||
+      cudaMemcpy(d_rhs, rhs_3, vbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaMemcpy(d_err, &zero, sizeof(int), cudaMemcpyHostToDevice) !=
+          cudaSuccess) {
     cleanup();
     return -2;
   }
-
-  const int zero = 0;
-  cudaMemcpy(d_lo, lower_3x3, mbytes, cudaMemcpyHostToDevice);
-  cudaMemcpy(d_di, diag_3x3, mbytes, cudaMemcpyHostToDevice);
-  cudaMemcpy(d_up, upper_3x3, mbytes, cudaMemcpyHostToDevice);
-  cudaMemcpy(d_rhs, rhs_3, vbytes, cudaMemcpyHostToDevice);
-  cudaMemcpy(d_err, &zero, sizeof(int), cudaMemcpyHostToDevice);
 
   const int threads = 128;
   const int blocks  = (batch_size + threads - 1) / threads;
@@ -554,13 +530,20 @@ int oled_sim_cuda_batch_block_thomas(int batch_size, int n_cells,
   }
 
   int host_err = 0;
-  cudaMemcpy(&host_err, d_err, sizeof(int), cudaMemcpyDeviceToHost);
+  if (cudaMemcpy(&host_err, d_err, sizeof(int), cudaMemcpyDeviceToHost) !=
+      cudaSuccess) {
+    cleanup();
+    return -3;
+  }
   if (host_err != 0) {
     cleanup();
     return -4;
   }
 
-  cudaMemcpy(sol_3, d_sol, vbytes, cudaMemcpyDeviceToHost);
+  if (cudaMemcpy(sol_3, d_sol, vbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    cleanup();
+    return -3;
+  }
   cleanup();
   return 0;
 }

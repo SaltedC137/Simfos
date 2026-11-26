@@ -9,7 +9,6 @@
 #include <sstream>
 
 #include "base/constants.hpp"
-#include "utils/check.hpp"
 
 namespace sim {
 namespace {

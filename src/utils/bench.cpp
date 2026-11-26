@@ -30,19 +30,19 @@ void run_all_benchmarks(int warmup, int iters) {
     double sum_ns = 0.0;
     double min_ns = std::numeric_limits<double>::infinity();
     for (int i = 0; i < iters; ++i) {
-      const auto          c0 = std::chrono::steady_clock::now();
+      const auto c0          = std::chrono::steady_clock::now();
       const std::uint64_t t0 = ticks();
       b.fn();
       SIM_BENCH_DO_NOT_OPTIMIZE(0);
       const std::uint64_t t1 = ticks();
-      const auto          c1 = std::chrono::steady_clock::now();
+      const auto c1          = std::chrono::steady_clock::now();
 
       // Guard against cross-core RDTSC underflow during blocking GPU/OS syncs.
       const double wall_ns = static_cast<double>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(c1 - c0)
               .count());
-      const double ns = (t1 >= t0 && wall_ns < 1.0e6) ? ticks_to_ns(t1 - t0)
-                                                      : wall_ns;
+      const double ns =
+          (t1 >= t0 && wall_ns < 1.0e6) ? ticks_to_ns(t1 - t0) : wall_ns;
       sum_ns += ns;
       min_ns = std::min(ns, min_ns);
     }
