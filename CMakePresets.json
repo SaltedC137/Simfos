@@ -8,8 +8,8 @@
   "configurePresets": [
     {
       "name": "default",
-      "displayName": "Default Release (vcpkg + Ninja)",
-      "description": "Optimized release build using Ninja and vcpkg toolchain",
+      "displayName": "Default Release (Ninja)",
+      "description": "Optimized release build using Ninja",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
@@ -22,7 +22,7 @@
     },
     {
       "name": "release",
-      "displayName": "Release Build (AVX2 / OpenMP / High-Performance)",
+      "displayName": "Release Build (AVX2 / OpenMP / TBB)",
       "description": "High-performance release with maximum compiler vectorization",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/release",
@@ -35,9 +35,40 @@
       }
     },
     {
+      "name": "asan",
+      "displayName": "Debug + AddressSanitizer / LeakSanitizer",
+      "description": "Debug symbols with ASan + LSan memory leak and bounds checking",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ENABLE_ASAN": "ON",
+        "BUILD_OLED_SIM_CLI": "ON",
+        "BUILD_OLED_SIM_PYTHON": "OFF",
+        "BUILD_OLED_SIM_TESTS": "ON",
+        "BUILD_OLED_SIM_CUDA": "OFF",
+        "ENABLE_NATIVE_OPTIMIZATION": "OFF"
+      }
+    },
+    {
+      "name": "cuda",
+      "displayName": "Release + CUDA GPU Optical Backend",
+      "description": "Release build with CUDA GPU acceleration enabled",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cuda",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_OLED_SIM_CLI": "ON",
+        "BUILD_OLED_SIM_PYTHON": "OFF",
+        "BUILD_OLED_SIM_TESTS": "ON",
+        "BUILD_OLED_SIM_CUDA": "ON",
+        "ENABLE_NATIVE_OPTIMIZATION": "ON"
+      }
+    },
+    {
       "name": "debug",
-      "displayName": "Debug Build (Sanitizers + Symbols)",
-      "description": "Debug symbols with bounds checking and address sanitizers",
+      "displayName": "Debug Build (Symbols)",
+      "description": "Debug symbols without optimizations",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/debug",
       "cacheVariables": {
@@ -55,6 +86,14 @@
       "configurePreset": "release"
     },
     {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda"
+    },
+    {
       "name": "debug",
       "configurePreset": "debug"
     }
@@ -63,6 +102,20 @@
     {
       "name": "release",
       "configurePreset": "release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda",
       "output": {
         "outputOnFailure": true
       }

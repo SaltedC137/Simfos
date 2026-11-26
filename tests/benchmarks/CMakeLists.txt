@@ -1,0 +1,4 @@
+add_executable(oled_sim_bench_test benchtest.cpp)
+oled_sim_apply_compile_settings(oled_sim_bench_test)
+target_link_libraries(oled_sim_bench_test PRIVATE oledsim)
+add_test(NAME oled_sim_bench_test COMMAND oled_sim_bench_test --iters 20)

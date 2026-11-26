@@ -1,0 +1,1 @@
+oled_sim_add_catch_test(oled_sim_linalg_test linalgtest.cpp)
