@@ -54,12 +54,12 @@ inline check_result eval_finite_check(const t &v, const char *expr) {
 // NOLINTBEGIN(bugprone-macro-parentheses)
 #define SIM_CHECK(condition)                                                   \
   SIM_LIKELY(static_cast<bool>(condition))                                     \
-      ? static_cast<void>(0)                                                   \
-      : ::sim::utils::message_voidify() &                                      \
-            ::sim::utils::log_message(::sim::utils::log_level::fatal,          \
-                                      __FILE__, __LINE__)                      \
-                    .stream()                                                  \
-                << "Check failed: " #condition " "
+  ? static_cast<void>(0)                                                       \
+  : ::sim::utils::message_voidify() &                                          \
+          ::sim::utils::log_message(::sim::utils::log_level::fatal, __FILE__,  \
+                                    __LINE__)                                  \
+                  .stream()                                                    \
+              << "Check failed: " #condition " "
 
 #ifndef CHECK
 #define CHECK(condition) SIM_CHECK(condition)

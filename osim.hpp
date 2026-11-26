@@ -38,5 +38,10 @@
 #include "solver/parameterinversion.hpp" // IWYU pragma: export
 #include "solver/simulator.hpp"          // IWYU pragma: export
 
-// Prior library, NERRE literature provider & JSON serialization
-#include "io/datainterface.hpp" // IWYU pragma: export
+// Prior library, stack parser, NERRE literature provider & JSON serialization
+#include "io/datainterface.hpp"  // IWYU pragma: export
+#include "io/dataprovider.hpp"   // IWYU pragma: export
+#include "io/jsonprovider.hpp"   // IWYU pragma: export
+#include "io/jsonserializer.hpp" // IWYU pragma: export
+#include "io/materialdb.hpp"     // IWYU pragma: export
+#include "io/stackparser.hpp"    // IWYU pragma: export

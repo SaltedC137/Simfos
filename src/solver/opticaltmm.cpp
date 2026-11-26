@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <complex>
+#include <numbers>
 #include <utility>
 #include <vector>
 
@@ -478,7 +479,7 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
     const double lam = cfg.lambda_min_nm + static_cast<double>(i) * d_lam;
     res.wavelengths_nm[static_cast<std::size_t>(i)] = lam;
     const double diff = (lam - lambda_peak) / fwhm;
-    const double val  = std::exp(-4.0 * std::log(2.0) * diff * diff);
+    const double val  = std::exp(-4.0 * std::numbers::ln2 * diff * diff);
     res.pl_spectrum_norm[static_cast<std::size_t>(i)] = val;
     pl_area += val * d_lam;
   }

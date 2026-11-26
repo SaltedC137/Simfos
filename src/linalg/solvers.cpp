@@ -247,44 +247,49 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
     std::vector<double> h(static_cast<std::size_t>((m + 1) * m), 0.0);
     std::vector<double> cs(static_cast<std::size_t>(m), 0.0);
     std::vector<double> sn(static_cast<std::size_t>(m), 0.0);
-    std::vector<double> g(static_cast<std::size_t>(m + 1), 0.0);
+    const auto mu = static_cast<std::size_t>(m);
+    std::vector<double> g(mu + 1U, 0.0);
     g[0]      = beta;
 
     auto h_at = [&](int row, int col) -> double & {
-      return h[static_cast<std::size_t>(col * (m + 1) + row)];
+      return h[static_cast<std::size_t>(col) * (mu + 1U) +
+               static_cast<std::size_t>(row)];
     };
 
     int k_done = 0;
     for (int j = 0; j < m && total_iters < max_iters; ++j) {
+      const auto ju = static_cast<std::size_t>(j);
       ++total_iters;
       if (precond != nullptr) {
-        precond->mult(v[static_cast<std::size_t>(j)], z);
+        precond->mult(v[ju], z);
         op.mult(z, w);
       } else {
-        op.mult(v[static_cast<std::size_t>(j)], w);
+        op.mult(v[ju], w);
       }
 
       // Modified Gram-Schmidt orthogonalization.
       for (int i = 0; i <= j; ++i) {
-        const double hij = w.dot(v[static_cast<std::size_t>(i)]);
+        const auto iu    = static_cast<std::size_t>(i);
+        const double hij = w.dot(v[iu]);
         h_at(i, j)       = hij;
-        w.axpy(-hij, v[static_cast<std::size_t>(i)]);
+        w.axpy(-hij, v[iu]);
       }
       const double h_sub = w.norm_l2();
       h_at(j + 1, j)     = h_sub;
 
       if (h_sub > 1.0e-15) {
-        v[static_cast<std::size_t>(j + 1)] = w;
-        v[static_cast<std::size_t>(j + 1)].scale(1.0 / h_sub);
+        v[ju + 1U] = w;
+        v[ju + 1U].scale(1.0 / h_sub);
       } else {
-        v[static_cast<std::size_t>(j + 1)].resize(n);
-        v[static_cast<std::size_t>(j + 1)].zero();
+        v[ju + 1U].resize(n);
+        v[ju + 1U].zero();
       }
 
       // Apply previous Givens rotations to column j.
       for (int i = 0; i < j; ++i) {
-        const double c    = cs[static_cast<std::size_t>(i)];
-        const double s    = sn[static_cast<std::size_t>(i)];
+        const auto iu     = static_cast<std::size_t>(i);
+        const double c    = cs[iu];
+        const double s    = sn[iu];
         const double temp = c * h_at(i, j) + s * h_at(i + 1, j);
         h_at(i + 1, j)    = -s * h_at(i, j) + c * h_at(i + 1, j);
         h_at(i, j)        = temp;
@@ -295,24 +300,24 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
       const double b_val = h_at(j + 1, j);
       const double denom = std::hypot(a, b_val);
       if (denom > 1.0e-30) {
-        cs[static_cast<std::size_t>(j)] = a / denom;
-        sn[static_cast<std::size_t>(j)] = b_val / denom;
+        cs[ju] = a / denom;
+        sn[ju] = b_val / denom;
       } else {
-        cs[static_cast<std::size_t>(j)] = 1.0;
-        sn[static_cast<std::size_t>(j)] = 0.0;
+        cs[ju] = 1.0;
+        sn[ju] = 0.0;
       }
-      const double cj                    = cs[static_cast<std::size_t>(j)];
-      const double sj                    = sn[static_cast<std::size_t>(j)];
-      h_at(j, j)                         = cj * a + sj * b_val;
-      h_at(j + 1, j)                     = 0.0;
+      const double cj = cs[ju];
+      const double sj = sn[ju];
+      h_at(j, j)      = cj * a + sj * b_val;
+      h_at(j + 1, j)  = 0.0;
 
-      const double gj                    = g[static_cast<std::size_t>(j)];
-      g[static_cast<std::size_t>(j)]     = cj * gj;
-      g[static_cast<std::size_t>(j + 1)] = -sj * gj;
+      const double gj = g[ju];
+      g[ju]           = cj * gj;
+      g[ju + 1U]      = -sj * gj;
 
-      k_done                             = j + 1;
-      res.iterations                     = total_iters;
-      res.final_resid = std::abs(g[static_cast<std::size_t>(j + 1)]);
+      k_done          = j + 1;
+      res.iterations  = total_iters;
+      res.final_resid = std::abs(g[ju + 1U]);
       if (res.final_resid <= tol) {
         break;
       }

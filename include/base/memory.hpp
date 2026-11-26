@@ -91,12 +91,12 @@ public:
   [[nodiscard]] memory_stats stats() const noexcept;
   void reset_transfer_counters() noexcept;
 
+  memory_manager(const memory_manager &)            = delete;
+  memory_manager &operator=(const memory_manager &) = delete;
+
 private:
   memory_manager();
   ~memory_manager();
-
-  memory_manager(const memory_manager &)            = delete;
-  memory_manager &operator=(const memory_manager &) = delete;
 
   struct impl;
   impl *impl_ = nullptr;

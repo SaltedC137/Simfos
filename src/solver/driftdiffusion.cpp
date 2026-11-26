@@ -137,23 +137,43 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
 
     // Compute active-variable step norms: ignore clamped minority cells pinned
     // at log_theta_min moving further below floor so they don't stall global
-    // damping (P1-1).
+    // Bank-Rose logarithmic soft-damping for depleted minority carrier cells:
+    // prevents giant negative Newton steps (e.g. -1e10 in a depleted blocking
+    // layer where s < -30) from throttling the global alpha to 1e-10 and
+    // freezing the entire device, while preserving exact Newton direction for
+    // all active cells and small steps (quadratic convergence intact).
+    auto bank_rose_damp = [](double ds, double s_cur) noexcept -> double {
+      const double ads = std::abs(ds);
+      if (ads <= 1.0) {
+        return ds;
+      }
+      // For depleted cells (theta < 1e-13) or huge negative steps pushing
+      // density toward zero, apply smooth logarithmic compression.
+      if (s_cur < -30.0 || ds < -6.0) {
+        const double comp = 3.0 * std::log1p(ads / 3.0);
+        return (ds >= 0.0) ? comp : -comp;
+      }
+      return ds;
+    };
+
     double max_dpsi        = 0.0;
     double max_dlog_active = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
       max_dpsi = std::max(max_dpsi, std::abs(ws.delta[i](0)));
       if (cfg.enable_bipolar) {
+        ws.delta[i](1) = bank_rose_damp(ws.delta[i](1), ws.state[i](1));
         const bool pinned_n =
             (ws.state[i](1) <= constants::log_theta_min + 1.0e-6 &&
              ws.delta[i](1) < 0.0);
-        if (!pinned_n) {
+        if (!pinned_n && (ws.state[i](1) > -35.0 || ws.delta[i](1) > 0.0)) {
           max_dlog_active = std::max(max_dlog_active, std::abs(ws.delta[i](1)));
         }
       }
+      ws.delta[i](2) = bank_rose_damp(ws.delta[i](2), ws.state[i](2));
       const bool pinned_p =
           (ws.state[i](2) <= constants::log_theta_min + 1.0e-6 &&
            ws.delta[i](2) < 0.0);
-      if (!pinned_p) {
+      if (!pinned_p && (ws.state[i](2) > -35.0 || ws.delta[i](2) > 0.0)) {
         max_dlog_active = std::max(max_dlog_active, std::abs(ws.delta[i](2)));
       }
     }
@@ -337,7 +357,7 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
     const double r_pos         = std::max(0.0, recomb_si[i]);
     const double dz_i          = ws.grid.dz_m[i];
 
-    const bool in_eml = has_explicit_eml ? ci.is_emitting : true;
+    const bool in_eml          = has_explicit_eml ? ci.is_emitting : true;
     if (in_eml) {
       eml_thick_sum += dz_i;
       r_eml_int += r_pos * dz_i;

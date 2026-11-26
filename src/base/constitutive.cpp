@@ -102,18 +102,18 @@ void gf_eta_and_g_direct(double log_theta, double sigma_hat, double &eta_out,
   for (int i = 4; i >= 0; --i) {
     q_val = q_val * x2 + r_poly[static_cast<std::size_t>(i)];
     if (i > 0) {
-      dq = dq * x2 + static_cast<double>(i) * r_poly[static_cast<std::size_t>(i)];
+      dq = dq * x2 +
+           static_cast<double>(i) * r_poly[static_cast<std::size_t>(i)];
     }
   }
 
-  const double s_val  = xi * (1.0 + omx2 * q_val);
-  const double ds_dxi = (1.0 + omx2 * q_val) +
-                        2.0 * x2 * (omx2 * dq - q_val);
+  const double s_val   = xi * (1.0 + omx2 * q_val);
+  const double ds_dxi  = (1.0 + omx2 * q_val) + 2.0 * x2 * (omx2 * dq - q_val);
   const double dxi_du  = omx2 / l_sc;
   const double deta_du = std::max(1.0, 1.0 + 0.5 * sh * sh * ds_dxi * dxi_du);
 
-  eta_out = u + 0.5 * sh * sh * s_val;
-  g_out   = deta_du * du_ds;
+  eta_out              = u + 0.5 * sh * sh * s_val;
+  g_out                = deta_du * du_ds;
 }
 
 } // namespace
@@ -159,12 +159,13 @@ void gauss_fermi_log_theta_and_deriv(double eta, double sigma_hat,
   // Safeguarded bracketed Newton inversion of eta(s, sh) == target_eta to
   // full 1e-15 IEEE-754 machine precision (strictly consistent with
   // excess_chem_potential!).
-  double lo = std::clamp(eta - 0.5 * sh * sh - 2.0, constants::log_theta_min,
-                         -1.0e-12);
+  double lo =
+      std::clamp(eta - 0.5 * sh * sh - 2.0, constants::log_theta_min, -1.0e-12);
   double hi = -1.0e-12;
-  double s  = (eta < 0.0) ? std::clamp(eta + 0.5 * sh * sh, lo, -std::numbers::ln2)
-                          : std::clamp(-std::log1p(std::exp(-eta)),
-                                       -std::numbers::ln2, hi);
+  double s =
+      (eta < 0.0)
+          ? std::clamp(eta + 0.5 * sh * sh, lo, -std::numbers::ln2)
+          : std::clamp(-std::log1p(std::exp(-eta)), -std::numbers::ln2, hi);
   if (eta < 0.0) {
     hi = -std::numbers::ln2;
     lo = std::clamp(eta - 2.0, constants::log_theta_min, hi);
@@ -172,7 +173,7 @@ void gauss_fermi_log_theta_and_deriv(double eta, double sigma_hat,
     lo = -std::numbers::ln2;
     hi = -1.0e-12;
   }
-  s = std::clamp(s, lo, hi);
+  s        = std::clamp(s, lo, hi);
 
   double g = 1.0;
   for (int iter = 0; iter < 40; ++iter) {
@@ -227,15 +228,15 @@ double compute_mobility(const material_params &mat, bool is_electron,
   // Valid strictly for sigma_hat >= 2.0 where delta > 0 (avoids the
   // sigma_hat_crit = 1.77918 sign-flip divergence). Smoothly blend with
   // Poole-Frenkel over [1.85, 2.15].
-  const double vt        = constants::thermal_voltage(std::max(temperature_k, 10.0));
+  const double vt = constants::thermal_voltage(std::max(temperature_k, 10.0));
   const double sigma_hat = std::max(mat.dos_sigma_ev / vt, 0.0);
   if (sigma_hat <= 1.85) {
     return eval_pf();
   }
 
-  const double sh_eff = std::max(sigma_hat, 2.0);
-  const double n0     = std::max(mat.dos_sites_m3, 1.0e24);
-  const double theta  = std::clamp(carrier_density_m3 / n0, 1.0e-18, 0.5);
+  const double sh_eff     = std::max(sigma_hat, 2.0);
+  const double n0         = std::max(mat.dos_sites_m3, 1.0e24);
+  const double theta      = std::clamp(carrier_density_m3 / n0, 1.0e-18, 0.5);
 
   const double s2_minus_s = sh_eff * sh_eff - sh_eff;
   const double delta = 2.0 * (std::log(s2_minus_s) - std::log(std::log(4.0))) /
@@ -245,7 +246,7 @@ double compute_mobility(const material_params &mat, bool is_electron,
           ? std::clamp(0.5 * s2_minus_s * std::pow(2.0 * theta, delta), 0.0,
                        9.21)
           : 0.0;
-  const double g1 = std::exp(g1_exp);
+  const double g1        = std::exp(g1_exp);
 
   const double a_lattice = std::cbrt(1.0 / n0);
   const double sigma_j   = sh_eff * vt * constants::elementary_charge;
@@ -349,9 +350,9 @@ double reduced_langevin_rate(const material_params &mat, double mu_n_m2_vs,
                          (mu_n_m2_vs + mu_p_m2_vs);
 
   const double eg_ev = std::max(mat.lumo_ev - mat.homo_ev, 0.1);
-  const double vt    = constants::thermal_voltage(std::max(temperature_k, 10.0));
-  const double n0    = std::max(mat.dos_sites_m3, 1.0e24);
-  const double arg   = -(eg_ev / vt) - gamma_n - gamma_p;
+  const double vt  = constants::thermal_voltage(std::max(temperature_k, 10.0));
+  const double n0  = std::max(mat.dos_sites_m3, 1.0e24);
+  const double arg = -(eg_ev / vt) - gamma_n - gamma_p;
   const double ni_sq =
       (arg > -650.0) ? (n0 * n0 * std::exp(std::min(arg, 50.0))) : 0.0;
   return gamma_l * (n_m3 * p_m3 - ni_sq);

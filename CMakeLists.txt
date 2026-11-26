@@ -204,7 +204,10 @@ add_library(oledsim STATIC
     src/solver/excitonkinetics.cpp
     src/solver/parameterinversion.cpp
     src/solver/simulator.cpp
-    src/io/datainterface.cpp
+    src/io/materialdb.cpp
+    src/io/stackparser.cpp
+    src/io/jsonprovider.cpp
+    src/io/jsonserializer.cpp
     ${OLED_SIM_EXTRA_SOURCES}
 )
 

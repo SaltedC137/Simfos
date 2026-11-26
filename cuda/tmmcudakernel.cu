@@ -547,33 +547,33 @@ __global__ void batch_block_thomas_soa_kernel(
     return;
   }
 
-  const size_t B = static_cast<size_t>(batch_size);
-  auto load_m    = [&](const double *arr, int cell, double out[9]) {
+  const size_t batch_cnt = static_cast<size_t>(batch_size);
+  auto load_m            = [&](const double *arr, int cell, double out[9]) {
     const size_t base =
-        static_cast<size_t>(cell) * 9U * B + static_cast<size_t>(b);
+        static_cast<size_t>(cell) * 9U * batch_cnt + static_cast<size_t>(b);
     for (int k = 0; k < 9; ++k) {
-      out[k] = arr[base + static_cast<size_t>(k) * B];
+      out[k] = arr[base + static_cast<size_t>(k) * batch_cnt];
     }
   };
   auto store_m = [&](double *arr, int cell, const double in[9]) {
     const size_t base =
-        static_cast<size_t>(cell) * 9U * B + static_cast<size_t>(b);
+        static_cast<size_t>(cell) * 9U * batch_cnt + static_cast<size_t>(b);
     for (int k = 0; k < 9; ++k) {
-      arr[base + static_cast<size_t>(k) * B] = in[k];
+      arr[base + static_cast<size_t>(k) * batch_cnt] = in[k];
     }
   };
   auto load_v = [&](const double *arr, int cell, double out[3]) {
     const size_t base =
-        static_cast<size_t>(cell) * 3U * B + static_cast<size_t>(b);
+        static_cast<size_t>(cell) * 3U * batch_cnt + static_cast<size_t>(b);
     for (int k = 0; k < 3; ++k) {
-      out[k] = arr[base + static_cast<size_t>(k) * B];
+      out[k] = arr[base + static_cast<size_t>(k) * batch_cnt];
     }
   };
   auto store_v = [&](double *arr, int cell, const double in[3]) {
     const size_t base =
-        static_cast<size_t>(cell) * 3U * B + static_cast<size_t>(b);
+        static_cast<size_t>(cell) * 3U * batch_cnt + static_cast<size_t>(b);
     for (int k = 0; k < 3; ++k) {
-      arr[base + static_cast<size_t>(k) * B] = in[k];
+      arr[base + static_cast<size_t>(k) * batch_cnt] = in[k];
     }
   };
 
@@ -934,26 +934,26 @@ int oled_sim_cuda_batch_block_thomas(int batch_size, int n_cells,
       !upper_3x3 || !rhs_3 || !sol_3) {
     return -1;
   }
-  const size_t b = static_cast<size_t>(batch_size);
-  const size_t n = static_cast<size_t>(n_cells);
-  std::vector<double> lo_soa(n * 9U * b);
-  std::vector<double> di_soa(n * 9U * b);
-  std::vector<double> up_soa(n * 9U * b);
-  std::vector<double> rh_soa(n * 3U * b);
-  std::vector<double> so_soa(n * 3U * b);
+  const size_t batch_cnt = static_cast<size_t>(batch_size);
+  const size_t cell_cnt  = static_cast<size_t>(n_cells);
+  std::vector<double> lo_soa(cell_cnt * 9U * batch_cnt);
+  std::vector<double> di_soa(cell_cnt * 9U * batch_cnt);
+  std::vector<double> up_soa(cell_cnt * 9U * batch_cnt);
+  std::vector<double> rh_soa(cell_cnt * 3U * batch_cnt);
+  std::vector<double> so_soa(cell_cnt * 3U * batch_cnt);
 
-  for (size_t b = 0; b < b; ++b) {
-    for (size_t i = 0; i < n; ++i) {
-      const size_t mo_aos = (b * n + i) * 9U;
-      const size_t vo_aos = (b * n + i) * 3U;
+  for (size_t b_idx = 0; b_idx < batch_cnt; ++b_idx) {
+    for (size_t i = 0; i < cell_cnt; ++i) {
+      const size_t mo_aos = (b_idx * cell_cnt + i) * 9U;
+      const size_t vo_aos = (b_idx * cell_cnt + i) * 3U;
       for (size_t k = 0; k < 9U; ++k) {
-        const size_t dst = (i * 9U + k) * b + b;
+        const size_t dst = (i * 9U + k) * batch_cnt + b_idx;
         lo_soa[dst]      = lower_3x3[mo_aos + k];
         di_soa[dst]      = diag_3x3[mo_aos + k];
         up_soa[dst]      = upper_3x3[mo_aos + k];
       }
       for (size_t k = 0; k < 3U; ++k) {
-        rh_soa[(i * 3U + k) * B + b] = rhs_3[vo_aos + k];
+        rh_soa[(i * 3U + k) * batch_cnt + b_idx] = rhs_3[vo_aos + k];
       }
     }
   }
@@ -965,11 +965,11 @@ int oled_sim_cuda_batch_block_thomas(int batch_size, int n_cells,
     return rc;
   }
 
-  for (size_t b = 0; b < b; ++b) {
-    for (size_t i = 0; i < n; ++i) {
-      const size_t vo_aos = (b * n + i) * 3U;
+  for (size_t b_idx = 0; b_idx < batch_cnt; ++b_idx) {
+    for (size_t i = 0; i < cell_cnt; ++i) {
+      const size_t vo_aos = (b_idx * cell_cnt + i) * 3U;
       for (size_t k = 0; k < 3U; ++k) {
-        sol_3[vo_aos + k] = so_soa[(i * 3U + k) * B + b];
+        sol_3[vo_aos + k] = so_soa[(i * 3U + k) * batch_cnt + b_idx];
       }
     }
   }

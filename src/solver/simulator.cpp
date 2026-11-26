@@ -128,7 +128,7 @@ simulation_result oled_simulator::run_full_simulation(
   res.exciton = exc_solver.solve(stack, res.electrical, res.optical, ep);
   if (!res.exciton.success) {
     res.success = false;
-    res.warnings.push_back("Exciton kinetics solver failed");
+    res.warnings.emplace_back("Exciton kinetics solver failed");
     return res;
   }
 
@@ -168,7 +168,7 @@ simulation_result oled_simulator::run_full_simulation(
   if (!std::isfinite(res.eqe_max_percent) || !std::isfinite(res.cie_x) ||
       !std::isfinite(res.cie_y)) {
     res.success = false;
-    res.warnings.push_back("Simulation produced non-finite summary metrics");
+    res.warnings.emplace_back("Simulation produced non-finite summary metrics");
     return res;
   }
   res.success = true;

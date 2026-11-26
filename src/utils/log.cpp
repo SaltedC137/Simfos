@@ -127,7 +127,7 @@ log_message::~log_message() noexcept {
       const std::scoped_lock lock(g_log_mutex);
       std::cerr << output << std::flush;
     }
-  } catch (...) {
+  } catch (...) { // NOLINT(bugprone-empty-catch)
     // Never propagate exceptions out of a destructor.
   }
   if (level_ == log_level::fatal) {

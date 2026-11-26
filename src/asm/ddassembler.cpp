@@ -5,7 +5,6 @@
 #include <stdexcept>
 
 #include "base/constitutive.hpp"
-#include "utils/check.hpp"
 
 namespace sim::assembly {
 
@@ -626,17 +625,16 @@ double dd_assembler::compute_weighted_residual_norm(
   // spurious O(1) weighted residuals while still catching real low-bias error.
   double j_device_max = 0.0;
   for (std::size_t f = 0; f <= n; ++f) {
-    j_device_max =
-        std::max(j_device_max,
-                 std::abs(ws.jn_face_buf[f]) + std::abs(ws.jp_face_buf[f]));
+    j_device_max = std::max(j_device_max, std::abs(ws.jn_face_buf[f]) +
+                                              std::abs(ws.jp_face_buf[f]));
   }
   const double j_floor = std::max(1.0e-4 * j_device_max, 1.0e-9);
 
-  double max_scaled = 0.0;
+  double max_scaled    = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
     const double s0 =
         std::max({1.0, ws.anode_eps_cond_hat, ws.cathode_eps_cond_hat});
-    max_scaled = std::max(max_scaled, std::abs(res[i](0)) / s0);
+    max_scaled           = std::max(max_scaled, std::abs(res[i](0)) / s0);
 
     const double theta_n = std::exp(ws.state[i](1));
     const double theta_p = std::exp(ws.state[i](2));
