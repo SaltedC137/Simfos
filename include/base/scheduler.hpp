@@ -1,0 +1,151 @@
+/**
+ * @file scheduler.hpp
+ * @brief Unified MFEM/libCEED-inspired backend & task scheduler with nested
+ *        parallelism guard and cooperative cancellation (namespace sim::base)
+ */
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+
+#ifdef OLED_SIM_HAS_TBB
+#include <tbb/parallel_for.h>
+#endif
+
+namespace sim::base {
+
+enum class exec_backend : std::uint8_t {
+  cpu_seq    = 0,
+  cpu_tbb    = 1,
+  cpu_openmp = 2,
+  cuda       = 3
+};
+
+// Cooperative thread-safe cancellation handle usable from C++, Qt6, and Python.
+class cancel_token {
+public:
+  cancel_token() : flag_(std::make_shared<std::atomic<bool>>(false)) {}
+
+  void request_cancel() noexcept {
+    if (flag_) {
+      flag_->store(true, std::memory_order_release);
+    }
+  }
+
+  void reset() noexcept {
+    if (flag_) {
+      flag_->store(false, std::memory_order_release);
+    }
+  }
+
+  [[nodiscard]] bool is_cancelled() const noexcept {
+    return flag_ && flag_->load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] std::atomic<bool> *raw_flag() noexcept { return flag_.get(); }
+
+private:
+  std::shared_ptr<std::atomic<bool>> flag_;
+};
+
+// RAII guard tracking thread-local parallel nesting depth so outer parallel
+// loops (e.g. batch sweeps or multi-start inversion) never trigger N^2
+// TBB+OpenMP thread oversubscription in inner loops (e.g. optical TMM).
+class parallel_region_guard {
+public:
+  parallel_region_guard() noexcept;
+  ~parallel_region_guard() noexcept;
+
+  parallel_region_guard(const parallel_region_guard &)            = delete;
+  parallel_region_guard &operator=(const parallel_region_guard &) = delete;
+};
+
+class task_scheduler {
+public:
+  static task_scheduler &instance() noexcept;
+
+  void configure(exec_backend preferred_backend,
+                 std::size_t max_threads = 0) noexcept;
+
+  [[nodiscard]] exec_backend active_backend() const noexcept;
+  [[nodiscard]] std::size_t max_threads() const noexcept;
+  [[nodiscard]] static bool in_parallel_region() noexcept;
+  [[nodiscard]] static int nesting_depth() noexcept;
+
+  // Exception-safe parallel_for with automatic nesting guard.
+  // Inner calls while already inside a parallel region execute sequentially.
+  template <typename fn_t>
+  void parallel_for(std::size_t begin, std::size_t end, fn_t &&fn) const {
+    if (end <= begin) {
+      return;
+    }
+    const std::size_t count = end - begin;
+    if (count == 1 || in_parallel_region() ||
+        active_backend() == exec_backend::cpu_seq || max_threads() <= 1) {
+      for (std::size_t i = begin; i < end; ++i) {
+        fn(i);
+      }
+      return;
+    }
+
+    std::exception_ptr first_exc = nullptr;
+    std::mutex exc_mtx;
+    auto safe_body = [&](std::size_t i) {
+      parallel_region_guard guard;
+      try {
+        fn(i);
+      } catch (...) {
+        const std::scoped_lock lock(exc_mtx);
+        if (!first_exc) {
+          first_exc = std::current_exception();
+        }
+      }
+    };
+
+#ifdef OLED_SIM_HAS_TBB
+    if (active_backend() == exec_backend::cpu_tbb ||
+        active_backend() == exec_backend::cuda) {
+      tbb::parallel_for(begin, end, safe_body);
+      if (first_exc) {
+        std::rethrow_exception(first_exc);
+      }
+      return;
+    }
+#endif
+
+#if defined(_OPENMP)
+    if (active_backend() == exec_backend::cpu_openmp) {
+      const int n_threads = static_cast<int>(max_threads());
+#pragma omp parallel for schedule(dynamic) num_threads(n_threads)
+      for (std::size_t i = begin; i < end; ++i) {
+        safe_body(i);
+      }
+      if (first_exc) {
+        std::rethrow_exception(first_exc);
+      }
+      return;
+    }
+#endif
+
+    for (std::size_t i = begin; i < end; ++i) {
+      fn(i);
+    }
+  }
+
+private:
+  task_scheduler();
+  ~task_scheduler() = default;
+
+  task_scheduler(const task_scheduler &)            = delete;
+  task_scheduler &operator=(const task_scheduler &) = delete;
+
+  std::atomic<exec_backend> backend_;
+  std::atomic<std::size_t> max_threads_;
+};
+
+} // namespace sim::base

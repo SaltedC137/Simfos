@@ -1,103 +1,134 @@
-/**
- * @file log.cpp
- * @author Aska Lyn
- * @brief Thread-safe colored logger implementation (namespace sim::utils)
- */
 #include "utils/log.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <iomanip>
 #include <mutex>
+#include <thread>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 namespace sim::utils {
 namespace {
 
-constexpr const char *color_reset   = "\033[0m";
-constexpr const char *color_debug   = "\033[36m";
-constexpr const char *color_info    = "\033[32m";
-constexpr const char *color_warning = "\033[33m";
-constexpr const char *color_error   = "\033[31m";
-constexpr const char *color_fatal   = "\033[1;31m";
+std::atomic<log_level> g_min_level{log_level::warning};
+std::mutex g_log_mutex;
 
-std::atomic<std::uint8_t> g_system_log_level{
-    static_cast<std::uint8_t>(log_level::warning)};
-
-std::tm safe_localtime(std::time_t t) noexcept {
-  std::tm result{};
-#if defined(_WIN32)
-  localtime_s(&result, &t);
+bool stderr_supports_color() noexcept {
+  static const bool enabled = []() noexcept {
+    if (std::getenv("NO_COLOR") != nullptr) {
+      return false;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    return ::isatty(::fileno(stderr)) != 0;
 #else
-  localtime_r(&t, &result);
+    return false;
 #endif
-  return result;
+  }();
+  return enabled;
+}
+
+const char *level_to_string(log_level level) noexcept {
+  switch (level) {
+  case log_level::debug:
+    return "DEBUG";
+  case log_level::info:
+    return "INFO ";
+  case log_level::warning:
+    return "WARN ";
+  case log_level::error:
+    return "ERROR";
+  case log_level::fatal:
+    return "FATAL";
+  case log_level::silent:
+    return "SILNT";
+  }
+  return "UNKWN";
+}
+
+const char *level_to_color(log_level level) noexcept {
+  if (!stderr_supports_color()) {
+    return "";
+  }
+  switch (level) {
+  case log_level::debug:
+    return "\033[36m";
+  case log_level::info:
+    return "\033[32m";
+  case log_level::warning:
+    return "\033[33m";
+  case log_level::error:
+    return "\033[31m";
+  case log_level::fatal:
+    return "\033[1;31m";
+  case log_level::silent:
+    return "";
+  }
+  return "";
+}
+
+const char *extract_filename(const char *path) noexcept {
+  if (path == nullptr) {
+    return "";
+  }
+  const char *slash = std::strrchr(path, '/');
+  if (slash != nullptr) {
+    return slash + 1;
+  }
+  const char *backslash = std::strrchr(path, '\\');
+  return (backslash != nullptr) ? (backslash + 1) : path;
 }
 
 } // namespace
 
 void set_log_level(log_level level) noexcept {
-  g_system_log_level.store(static_cast<std::uint8_t>(level),
-                           std::memory_order_relaxed);
+  g_min_level.store(level, std::memory_order_relaxed);
 }
 
 log_level get_log_level() noexcept {
-  return static_cast<log_level>(
-      g_system_log_level.load(std::memory_order_relaxed));
+  return g_min_level.load(std::memory_order_relaxed);
 }
 
 log_message::log_message(log_level level, const char *file, int line)
     : level_(level) {
-  const auto now        = std::chrono::system_clock::now();
-  const auto time_t_now = std::chrono::system_clock::to_time_t(now);
-  const std::tm tm_now  = safe_localtime(time_t_now);
+  const auto now       = std::chrono::system_clock::now();
+  const auto now_time  = std::chrono::system_clock::to_time_t(now);
+  const auto now_ms    = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             now.time_since_epoch()) %
+                         1000;
 
-  const char *level_str = "UNKNOWN";
-  const char *color_str = color_reset;
+  std::tm local_tm{};
+#if defined(_WIN32)
+  localtime_s(&local_tm, &now_time);
+#else
+  localtime_r(&now_time, &local_tm);
+#endif
 
-  switch (level) {
-  case log_level::debug:
-    level_str = "DEBUG";
-    color_str = color_debug;
-    break;
-  case log_level::info:
-    level_str = "INFO";
-    color_str = color_info;
-    break;
-  case log_level::warning:
-    level_str = "WARN";
-    color_str = color_warning;
-    break;
-  case log_level::error:
-    level_str = "ERROR";
-    color_str = color_error;
-    break;
-  case log_level::fatal:
-    level_str = "FATAL";
-    color_str = color_fatal;
-    break;
-  case log_level::silent:
-    break;
-  }
-
-  stream_ << color_str << "[" << level_str << "] "
-          << std::put_time(&tm_now, "%Y-%m-%d %H:%M:%S") << " [" << file << ":"
-          << line << "] ";
+  const char *reset = stderr_supports_color() ? "\033[0m" : "";
+  stream_ << level_to_color(level) << "[" << std::put_time(&local_tm, "%H:%M:%S")
+          << "." << std::setfill('0') << std::setw(3) << now_ms.count() << "]"
+          << "[" << level_to_string(level) << "]"
+          << "[T" << std::this_thread::get_id() << "]"
+          << "[" << extract_filename(file) << ":" << line << "] " << reset;
 }
 
-log_message::~log_message() {
-  static std::mutex log_mutex;
-  {
-    std::lock_guard<std::mutex> lock(log_mutex);
-    if (level_ == log_level::fatal || level_ == log_level::error ||
-        level_ == log_level::warning) {
-      std::cerr << stream_.str() << color_reset << '\n';
-    } else {
-      std::cout << stream_.str() << color_reset << '\n';
+log_message::~log_message() noexcept {
+  try {
+    stream_ << '\n';
+    const std::string output = stream_.str();
+    {
+      const std::scoped_lock lock(g_log_mutex);
+      std::cerr << output << std::flush;
     }
+  } catch (...) {
+    // Never propagate exceptions out of a destructor.
   }
-
   if (level_ == log_level::fatal) {
     std::abort();
   }

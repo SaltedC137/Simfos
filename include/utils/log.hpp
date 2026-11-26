@@ -1,8 +1,7 @@
 /**
  * @file log.hpp
  * @author Aska Lyn
- * @brief Thread-safe logging utilities for OLED Simulator (namespace
- * sim::utils)
+ * @brief Thread-safe stderr logging utilities for OLED Simulator (sim::utils)
  */
 #pragma once
 
@@ -27,7 +26,7 @@ log_level get_log_level() noexcept;
 class log_message {
 public:
   log_message(log_level level, const char *file, int line);
-  ~log_message();
+  ~log_message() noexcept;
 
   log_message(const log_message &)            = delete;
   log_message &operator=(const log_message &) = delete;
@@ -45,7 +44,6 @@ public:
   void operator&(std::ostream & /*unused*/) const noexcept {}
 };
 
-// Convenience level aliases for macro ergonomics: LOG(INFO), LOG(WARNING), etc.
 inline constexpr log_level log_debug   = log_level::debug;
 inline constexpr log_level log_info    = log_level::info;
 inline constexpr log_level log_warning = log_level::warning;
@@ -61,8 +59,10 @@ inline constexpr log_level log_fatal   = log_level::fatal;
 #define SIM_LOG_LEVEL_FATAL ::sim::utils::log_level::fatal
 
 // NOLINTBEGIN(bugprone-macro-parentheses)
+// FATAL logs are never suppressed even when log_level::silent is active.
 #define LOG(level)                                                             \
-  (SIM_LOG_LEVEL_##level < ::sim::utils::get_log_level())                      \
+  ((SIM_LOG_LEVEL_##level != ::sim::utils::log_level::fatal) &&                \
+   (SIM_LOG_LEVEL_##level < ::sim::utils::get_log_level()))                    \
       ? static_cast<void>(0)                                                   \
       : ::sim::utils::message_voidify() &                                      \
             ::sim::utils::log_message(SIM_LOG_LEVEL_##level, __FILE__,         \
@@ -71,7 +71,8 @@ inline constexpr log_level log_fatal   = log_level::fatal;
 
 #define LOG_IF(level, condition)                                               \
   (!(condition)) ? static_cast<void>(0)                                        \
-  : (SIM_LOG_LEVEL_##level < ::sim::utils::get_log_level())                    \
+  : ((SIM_LOG_LEVEL_##level != ::sim::utils::log_level::fatal) &&              \
+     (SIM_LOG_LEVEL_##level < ::sim::utils::get_log_level()))                  \
       ? static_cast<void>(0)                                                   \
       : ::sim::utils::message_voidify() &                                      \
             ::sim::utils::log_message(SIM_LOG_LEVEL_##level, __FILE__,         \

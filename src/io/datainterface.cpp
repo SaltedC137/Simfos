@@ -1,5 +1,7 @@
 #include "io/datainterface.hpp"
 
+#include "utils/log.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>

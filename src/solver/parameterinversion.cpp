@@ -13,7 +13,6 @@
 #endif
 
 #include "solver/simulator.hpp"
-#include "utils/check.hpp"
 
 namespace sim {
 namespace {

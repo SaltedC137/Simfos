@@ -1,6 +1,6 @@
+#include <cmath>
 #include <cuComplex.h>
 #include <cuda_runtime.h>
-#include <math.h>
 
 #include "solver/simulator.hpp"
 
