@@ -1,392 +1,653 @@
-#include <cmath>
-#include <cuComplex.h>
 #include <cuda_runtime.h>
+#include <math.h>
+#include <stddef.h>
+#include <vector>
 
+#include "base/memory.hpp"
+#include "linalg/blocktridiagonal.hpp"
 #include "solver/simulator.hpp"
 
 namespace {
 
 constexpr int k_max_opt_layers = 32;
+constexpr int k_max_dipoles    = 16;
+constexpr int k_tmm_block_size = 128;
 
-__device__ inline cuDoubleComplex c_add(cuDoubleComplex a, cuDoubleComplex b) {
-  return cuCadd(a, b);
-}
-__device__ inline cuDoubleComplex c_sub(cuDoubleComplex a, cuDoubleComplex b) {
-  return cuCsub(a, b);
-}
-__device__ inline cuDoubleComplex c_mul(cuDoubleComplex a, cuDoubleComplex b) {
-  return cuCmul(a, b);
-}
-__device__ inline cuDoubleComplex c_div(cuDoubleComplex a, cuDoubleComplex b) {
-  return cuCdiv(a, b);
-}
-__device__ inline double c_norm(cuDoubleComplex z) {
-  return cuCreal(z) * cuCreal(z) + cuCimag(z) * cuCimag(z);
+#define SIM_CUDA_CHECK(call, err_code)                                         \
+  do {                                                                         \
+    const cudaError_t sim_cuda_err_ = (call);                                  \
+    if (sim_cuda_err_ != cudaSuccess) {                                        \
+      cleanup();                                                               \
+      return (err_code);                                                       \
+    }                                                                          \
+  } while (false)
+
+struct d_cplx {
+  double re;
+  double im;
+};
+
+__device__ __forceinline__ d_cplx c_add(d_cplx a, d_cplx b) {
+  return {a.re + b.re, a.im + b.im};
 }
 
-__device__ inline cuDoubleComplex c_exp_i(cuDoubleComplex z) {
-  const double mag = exp(-cuCimag(z));
-  return make_cuDoubleComplex(mag * cos(cuCreal(z)), mag * sin(cuCreal(z)));
+__device__ __forceinline__ d_cplx c_sub(d_cplx a, d_cplx b) {
+  return {a.re - b.re, a.im - b.im};
 }
 
-__device__ inline cuDoubleComplex c_sqrt_pos_imag(cuDoubleComplex z) {
-  const double r      = hypot(cuCreal(z), cuCimag(z));
-  const double re     = sqrt(0.5 * fmax(0.0, r + cuCreal(z)));
-  const double im     = sqrt(0.5 * fmax(0.0, r - cuCreal(z)));
-  const double s_im   = (cuCimag(z) < 0.0) ? -im : im;
-  cuDoubleComplex out = make_cuDoubleComplex(re, s_im);
-  if (cuCimag(out) < 0.0 || (cuCimag(out) == 0.0 && cuCreal(out) < 0.0)) {
-    out = make_cuDoubleComplex(-cuCreal(out), -cuCimag(out));
+__device__ __forceinline__ d_cplx c_mul(d_cplx a, d_cplx b) {
+  return {a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re};
+}
+
+__device__ __forceinline__ d_cplx c_div(d_cplx a, d_cplx b) {
+  const double den = b.re * b.re + b.im * b.im + 1.0e-300;
+  return {(a.re * b.re + a.im * b.im) / den, (a.im * b.re - a.re * b.im) / den};
+}
+
+__device__ __forceinline__ double c_norm(d_cplx a) {
+  return a.re * a.re + a.im * a.im;
+}
+
+__device__ __forceinline__ d_cplx c_exp(d_cplx a) {
+  const double er = exp(fmax(-700.0, fmin(700.0, a.re)));
+  double s        = 0.0;
+  double c        = 0.0;
+  sincos(a.im, &s, &c);
+  return {er * c, er * s};
+}
+
+// Branch-safe complex square root avoiding catastrophic cancellation in
+// evanescent waves (P1-8): guarantees Im(kz) >= 0 (and Re(kz) >= 0 if Im == 0).
+__device__ __forceinline__ d_cplx c_sqrt_pos_imag(d_cplx a) {
+  const double r = hypot(a.re, a.im);
+  double xr      = 0.0;
+  double xi      = 0.0;
+  if (a.re >= 0.0) {
+    xr = sqrt(0.5 * (r + a.re));
+    xi = (xr > 0.0) ? (0.5 * a.im / xr) : 0.0;
+  } else {
+    xi = sqrt(0.5 * (r - a.re));
+    xr = (xi > 0.0) ? (0.5 * fabs(a.im) / xi) : 0.0;
+    if (a.im < 0.0) {
+      xi = -xi;
+    }
   }
-  return out;
+  if (xi < 0.0 || (xi == 0.0 && xr < 0.0)) {
+    xr = -xr;
+    xi = -xi;
+  }
+  return {xr, xi};
 }
 
-__device__ void cuda_half_stack(int num_layers, const double *thick,
-                                const double *n_re, const double *k_im,
-                                int emit_idx, int step, double lambda_nm,
-                                double u, bool is_tm, cuDoubleComplex &r_cum,
-                                cuDoubleComplex &t_cum) {
-  const double k0 = 6.2831853071795864769 / lambda_nm;
-  const int end   = (step < 0) ? 0 : (num_layers - 1);
-  r_cum           = make_cuDoubleComplex(0.0, 0.0);
-  t_cum           = make_cuDoubleComplex(1.0, 0.0);
+__device__ __forceinline__ d_cplx safe_kz(d_cplx n_val, double u) {
+  const d_cplx n2  = c_mul(n_val, n_val);
+  const d_cplx arg = {n2.re - u * u, n2.im};
+  return c_sqrt_pos_imag(arg);
+}
 
-  int curr        = end - step;
-  while (curr != emit_idx - step) {
-    const int next           = curr + step;
-    const cuDoubleComplex nc = make_cuDoubleComplex(n_re[curr], k_im[curr]);
-    const cuDoubleComplex nn = make_cuDoubleComplex(n_re[next], k_im[next]);
-    const cuDoubleComplex kzc =
-        c_sqrt_pos_imag(c_sub(c_mul(nc, nc), make_cuDoubleComplex(u * u, 0.0)));
-    const cuDoubleComplex kzn =
-        c_sqrt_pos_imag(c_sub(c_mul(nn, nn), make_cuDoubleComplex(u * u, 0.0)));
+__device__ __forceinline__ void fresnel_rt_dev(d_cplx n_a, d_cplx kz_a,
+                                               d_cplx n_b, d_cplx kz_b,
+                                               bool is_tm, d_cplx &r_ab,
+                                               d_cplx &t_ab) {
+  if (!is_tm) {
+    const d_cplx denom = c_add(kz_a, kz_b);
+    r_ab               = c_div(c_sub(kz_a, kz_b), denom);
+    t_ab               = c_div({2.0 * kz_a.re, 2.0 * kz_a.im}, denom);
+  } else {
+    const d_cplx na2   = c_mul(n_a, n_a);
+    const d_cplx nb2   = c_mul(n_b, n_b);
+    const d_cplx t1    = c_mul(nb2, kz_a);
+    const d_cplx t2    = c_mul(na2, kz_b);
+    const d_cplx denom = c_add(t1, t2);
+    r_ab               = c_div(c_sub(t1, t2), denom);
+    const d_cplx num   = c_mul(c_mul(n_a, n_b), {2.0 * kz_a.re, 2.0 * kz_a.im});
+    t_ab               = c_div(num, denom);
+  }
+}
 
-    cuDoubleComplex r_if, t_if;
-    if (!is_tm) {
-      const cuDoubleComplex den = c_add(kzc, kzn);
-      r_if                      = c_div(c_sub(kzc, kzn), den);
-      t_if = c_div(make_cuDoubleComplex(2.0 * cuCreal(kzc), 2.0 * cuCimag(kzc)),
-                   den);
-    } else {
-      const cuDoubleComplex nc2 = c_mul(nc, nc);
-      const cuDoubleComplex nn2 = c_mul(nn, nn);
-      const cuDoubleComplex t1  = c_mul(nn2, kzc);
-      const cuDoubleComplex t2  = c_mul(nc2, kzn);
-      const cuDoubleComplex den = c_add(t1, t2);
-      r_if                      = c_div(c_sub(t1, t2), den);
-      const cuDoubleComplex num = c_mul(c_mul(nc, nn), kzc);
-      t_if = c_div(make_cuDoubleComplex(2.0 * cuCreal(num), 2.0 * cuCimag(num)),
-                   den);
-    }
+__device__ void half_stack_rt_dev(int num_layers, const double *thickness_nm,
+                                  const double *n_real, const double *k_imag,
+                                  int start_idx, int step, double k0, double u,
+                                  bool is_tm, d_cplx &r_cum, d_cplx &t_cum) {
+  const int end = (step < 0) ? 0 : (num_layers - 1);
+  r_cum         = {0.0, 0.0};
+  t_cum         = {1.0, 0.0};
+  if (start_idx == end) {
+    return;
+  }
 
-    cuDoubleComplex ph1 = make_cuDoubleComplex(1.0, 0.0);
+  int curr = end - step;
+  while (curr != start_idx - step) {
+    const int next      = curr + step;
+    const d_cplx n_curr = {n_real[curr], k_imag[curr]};
+    const d_cplx n_next = {n_real[next], k_imag[next]};
+    const d_cplx kz_c   = safe_kz(n_curr, u);
+    const d_cplx kz_n   = safe_kz(n_next, u);
+
+    d_cplx r_if{};
+    d_cplx t_if{};
+    fresnel_rt_dev(n_curr, kz_c, n_next, kz_n, is_tm, r_if, t_if);
+
+    d_cplx ph1 = {1.0, 0.0};
     if (next != end) {
-      const double d = thick[next];
-      ph1            = c_exp_i(
-          make_cuDoubleComplex(k0 * d * cuCreal(kzn), k0 * d * cuCimag(kzn)));
+      const double d_next = thickness_nm[next];
+      const d_cplx i_arg  = {-k0 * kz_n.im * d_next, k0 * kz_n.re * d_next};
+      ph1                 = c_exp(i_arg);
     }
-    const cuDoubleComplex ph2 = c_mul(ph1, ph1);
-    const cuDoubleComplex den =
-        c_add(make_cuDoubleComplex(1.0, 0.0), c_mul(c_mul(r_if, r_cum), ph2));
-    r_cum = c_div(c_add(r_if, c_mul(r_cum, ph2)), den);
-    t_cum = c_div(c_mul(c_mul(t_if, t_cum), ph1), den);
-    if (curr == emit_idx) {
+    const d_cplx ph2   = c_mul(ph1, ph1);
+    const d_cplx r_ph2 = c_mul(r_cum, ph2);
+    const d_cplx denom = c_add({1.0, 0.0}, c_mul(r_if, r_ph2));
+
+    r_cum              = c_div(c_add(r_if, r_ph2), denom);
+    t_cum              = c_div(c_mul(c_mul(t_if, t_cum), ph1), denom);
+
+    if (curr == start_idx) {
       break;
     }
     curr -= step;
   }
 }
 
-__device__ void cuda_eval_cps(int num_layers, const double *thick,
-                              const double *n_re, const double *k_im,
-                              int emit_idx, double zm, double zp,
-                              double horiz_ratio, double lam, double u,
-                              double n_sub, double &kt_out, double &ks_out) {
-  const double k0 = 6.2831853071795864769 / lam;
-  const cuDoubleComplex nce =
-      make_cuDoubleComplex(n_re[emit_idx], k_im[emit_idx]);
-  const double ne = fmax(cuCreal(nce), 1.0);
-  const double ue = u / ne;
-  const cuDoubleComplex kze =
-      c_sqrt_pos_imag(c_sub(c_mul(nce, nce), make_cuDoubleComplex(u * u, 0.0)));
-  const cuDoubleComplex he = c_div(kze, nce);
-  if (hypot(cuCreal(he), cuCimag(he)) < 1.0e-7) {
-    kt_out = 0.0;
-    ks_out = 0.0;
+__device__ void
+eval_cps_prop_dev(int num_layers, const double *thickness_nm,
+                  const double *n_real, const double *k_imag, int emit_idx,
+                  int num_z_pts, const double *z_fracs, const double *z_weights,
+                  double horiz_ratio, double k0, double theta, double n_sub,
+                  double &kt_out, double &ks_s_out, double &ks_p_out) {
+  const d_cplx n_e = {n_real[emit_idx], k_imag[emit_idx]};
+  const double ne  = fmax(n_e.re, 1.0);
+  const double ue  = sin(theta);
+  const double ce  = cos(theta);
+  const double u   = ne * ue;
+  const d_cplx kz  = safe_kz(n_e, u);
+  const double kzr = fmax(kz.re, 1.0e-12);
+  const double d_e = thickness_nm[emit_idx];
+
+  d_cplx rm_s{}, tm_s{}, rp_s{}, tp_s{};
+  d_cplx rm_p{}, tm_p{}, rp_p{}, tp_p{};
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, -1, k0,
+                    u, false, rm_s, tm_s);
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, +1, k0,
+                    u, false, rp_s, tp_s);
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, -1, k0,
+                    u, true, rm_p, tm_p);
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, +1, k0,
+                    u, true, rp_p, tp_p);
+
+  const bool into_sub = (u < n_sub - 1.0e-9);
+  const double kz_sub = into_sub ? sqrt(fmax(0.0, n_sub * n_sub - u * u)) : 0.0;
+  const double p_pref = into_sub ? (kz_sub / kzr) : 0.0;
+
+  double acc_tot      = 0.0;
+  double acc_ss       = 0.0;
+  double acc_sp       = 0.0;
+
+  for (int dz_i = 0; dz_i < num_z_pts; ++dz_i) {
+    const double zm    = z_fracs[dz_i] * d_e;
+    const double zp    = (1.0 - z_fracs[dz_i]) * d_e;
+    const double w     = z_weights[dz_i];
+    const d_cplx ph_m  = c_exp({-k0 * kz.im * zm, k0 * kz.re * zm});
+    const d_cplx ph_p  = c_exp({-k0 * kz.im * zp, k0 * kz.re * zp});
+
+    const d_cplx am_s  = c_mul(rm_s, c_mul(ph_m, ph_m));
+    const d_cplx ap_s  = c_mul(rp_s, c_mul(ph_p, ph_p));
+    const d_cplx am_p  = c_mul(rm_p, c_mul(ph_m, ph_m));
+    const d_cplx ap_p  = c_mul(rp_p, c_mul(ph_p, ph_p));
+
+    const d_cplx one   = {1.0, 0.0};
+    const d_cplx den_s = c_sub(one, c_mul(am_s, ap_s));
+    const d_cplx den_p = c_sub(one, c_mul(am_p, ap_p));
+
+    const d_cplx g_perp =
+        c_div(c_mul(c_add(one, am_p), c_add(one, ap_p)), den_p);
+    const d_cplx g_par_s =
+        c_div(c_mul(c_add(one, am_s), c_add(one, ap_s)), den_s);
+    const d_cplx g_par_p =
+        c_div(c_mul(c_sub(one, am_p), c_sub(one, ap_p)), den_p);
+
+    const double k_perp = 1.5 * ue * ue * ue * g_perp.re;
+    const double k_par  = 0.75 * ue * (g_par_s.re + ce * ce * g_par_p.re);
+    const double kt_i =
+        fmax(0.0, horiz_ratio * k_par + (1.0 - horiz_ratio) * k_perp);
+    acc_tot += w * kt_i;
+
+    if (into_sub) {
+      const d_cplx eo_s =
+          c_div(c_mul(c_mul(tm_s, ph_m), c_add(one, ap_s)), den_s);
+      const d_cplx eo_p_h =
+          c_div(c_mul(c_mul(tm_p, ph_m), c_sub(one, ap_p)), den_p);
+      const d_cplx eo_p_v =
+          c_div(c_mul(c_mul(tm_p, ph_m), c_add(one, ap_p)), den_p);
+
+      const double ks_s_i = horiz_ratio * 0.375 * ue * p_pref * c_norm(eo_s);
+      const double ks_p_i =
+          (horiz_ratio * 0.375 * ue * ce * ce * c_norm(eo_p_h) +
+           (1.0 - horiz_ratio) * 0.75 * ue * ue * ue * c_norm(eo_p_v)) *
+          p_pref;
+      const double s_sum = ks_s_i + ks_p_i;
+      if (s_sum > kt_i && s_sum > 0.0) {
+        const double sc = kt_i / s_sum;
+        acc_ss += w * ks_s_i * sc;
+        acc_sp += w * ks_p_i * sc;
+      } else {
+        acc_ss += w * fmax(0.0, ks_s_i);
+        acc_sp += w * fmax(0.0, ks_p_i);
+      }
+    }
+  }
+
+  kt_out   = acc_tot;
+  ks_s_out = acc_ss;
+  ks_p_out = acc_sp;
+}
+
+__device__ double eval_cps_evan_dev(int num_layers, const double *thickness_nm,
+                                    const double *n_real, const double *k_imag,
+                                    int emit_idx, int num_z_pts,
+                                    const double *z_fracs,
+                                    const double *z_weights, double horiz_ratio,
+                                    double k0, double s_var) {
+  const d_cplx n_e = {n_real[emit_idx], k_imag[emit_idx]};
+  const double ne  = fmax(n_e.re, 1.0);
+  const double ch  = cosh(s_var);
+  const double sh  = sinh(s_var);
+  const double u   = ne * ch;
+  const d_cplx kz  = safe_kz(n_e, u);
+  const double d_e = thickness_nm[emit_idx];
+
+  d_cplx rm_s{}, tm_s{}, rp_s{}, tp_s{};
+  d_cplx rm_p{}, tm_p{}, rp_p{}, tp_p{};
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, -1, k0,
+                    u, false, rm_s, tm_s);
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, +1, k0,
+                    u, false, rp_s, tp_s);
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, -1, k0,
+                    u, true, rm_p, tm_p);
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, +1, k0,
+                    u, true, rp_p, tp_p);
+
+  double acc_tot = 0.0;
+  for (int dz_i = 0; dz_i < num_z_pts; ++dz_i) {
+    const double zm    = z_fracs[dz_i] * d_e;
+    const double zp    = (1.0 - z_fracs[dz_i]) * d_e;
+    const double w     = z_weights[dz_i];
+    const d_cplx ph_m  = c_exp({-k0 * kz.im * zm, k0 * kz.re * zm});
+    const d_cplx ph_p  = c_exp({-k0 * kz.im * zp, k0 * kz.re * zp});
+
+    const d_cplx am_s  = c_mul(rm_s, c_mul(ph_m, ph_m));
+    const d_cplx ap_s  = c_mul(rp_s, c_mul(ph_p, ph_p));
+    const d_cplx am_p  = c_mul(rm_p, c_mul(ph_m, ph_m));
+    const d_cplx ap_p  = c_mul(rp_p, c_mul(ph_p, ph_p));
+
+    const d_cplx one   = {1.0, 0.0};
+    const d_cplx den_s = c_sub(one, c_mul(am_s, ap_s));
+    const d_cplx den_p = c_sub(one, c_mul(am_p, ap_p));
+
+    const d_cplx g_perp =
+        c_div(c_mul(c_add(one, am_p), c_add(one, ap_p)), den_p);
+    const d_cplx g_par_s =
+        c_div(c_mul(c_add(one, am_s), c_add(one, ap_s)), den_s);
+    const d_cplx g_par_p =
+        c_div(c_mul(c_sub(one, am_p), c_sub(one, ap_p)), den_p);
+
+    const double k_perp = 1.5 * ch * ch * ch * g_perp.im;
+    const double k_par  = 0.75 * ch * (g_par_s.im - sh * sh * g_par_p.im);
+    acc_tot +=
+        w * fmax(0.0, horiz_ratio * k_par + (1.0 - horiz_ratio) * k_perp);
+  }
+  return acc_tot;
+}
+
+// 2D GPU TMM Kernel: blockIdx.x = wavelength index, threadIdx.x = u quadrature
+// lane across all 4 regions with __shared__ block reduction (P1-8).
+__global__ void tmm_2d_4region_kernel(
+    int num_layers, const double *thickness_nm, const double *n_real,
+    const double *k_imag, int emit_idx, int num_z_pts, const double *z_fracs,
+    const double *z_weights, double horiz_ratio, double n_sub, double u_max,
+    int num_lambda, const double *lambda_nm, int num_u_air, int num_u_sub,
+    int num_u_wg, int num_u_spp, double *out_purcell, double *out_air,
+    double *out_sub, double *out_wg, double *out_spp, double *out_abs) {
+  const int lam_idx = blockIdx.x;
+  if (lam_idx >= num_lambda) {
     return;
   }
 
-  cuDoubleComplex rms, tms, rps, tps, rmp, tmp, rpp, tpp;
-  cuda_half_stack(num_layers, thick, n_re, k_im, emit_idx, -1, lam, u, false,
-                  rms, tms);
-  cuda_half_stack(num_layers, thick, n_re, k_im, emit_idx, +1, lam, u, false,
-                  rps, tps);
-  cuda_half_stack(num_layers, thick, n_re, k_im, emit_idx, -1, lam, u, true,
-                  rmp, tmp);
-  cuda_half_stack(num_layers, thick, n_re, k_im, emit_idx, +1, lam, u, true,
-                  rpp, tpp);
+  __shared__ double sh_th[k_max_opt_layers];
+  __shared__ double sh_nr[k_max_opt_layers];
+  __shared__ double sh_ki[k_max_opt_layers];
+  __shared__ double sh_zf[k_max_dipoles];
+  __shared__ double sh_zw[k_max_dipoles];
 
-  const cuDoubleComplex phm = c_exp_i(
-      make_cuDoubleComplex(k0 * zm * cuCreal(kze), k0 * zm * cuCimag(kze)));
-  const cuDoubleComplex php = c_exp_i(
-      make_cuDoubleComplex(k0 * zp * cuCreal(kze), k0 * zp * cuCimag(kze)));
-  const cuDoubleComplex ams  = c_mul(rms, c_mul(phm, phm));
-  const cuDoubleComplex aps  = c_mul(rps, c_mul(php, php));
-  const cuDoubleComplex amp  = c_mul(rmp, c_mul(phm, phm));
-  const cuDoubleComplex app  = c_mul(rpp, c_mul(php, php));
-  const cuDoubleComplex one  = make_cuDoubleComplex(1.0, 0.0);
-  const cuDoubleComplex dens = c_sub(one, c_mul(ams, aps));
-  const cuDoubleComplex denp = c_sub(one, c_mul(amp, app));
+  const int tid = threadIdx.x;
+  if (tid < num_layers) {
+    sh_th[tid] = thickness_nm[tid];
+    sh_nr[tid] = n_real[tid];
+    sh_ki[tid] = k_imag[tid];
+  }
+  if (tid < num_z_pts) {
+    sh_zf[tid] = z_fracs[tid];
+    sh_zw[tid] = z_weights[tid];
+  }
+  __syncthreads();
 
-  const cuDoubleComplex gp =
-      c_div(c_mul(c_add(one, amp), c_add(one, app)), denp);
-  const cuDoubleComplex ghs =
-      c_div(c_mul(c_add(one, ams), c_add(one, aps)), dens);
-  const cuDoubleComplex ghp =
-      c_div(c_mul(c_sub(one, amp), c_sub(one, app)), denp);
+  const double lam       = lambda_nm[lam_idx];
+  const double k0        = 6.283185307179586476925286766559 / lam;
+  const double ne        = fmax(sh_nr[emit_idx], 1.0);
 
-  const double inv_ne = 1.0 / ne;
-  const double k_perp =
-      1.5 * inv_ne *
-      cuCreal(c_mul(c_div(make_cuDoubleComplex(ue * ue * ue, 0.0), he), gp));
-  const double k_par = 0.75 * inv_ne *
-                       cuCreal(c_mul(c_div(make_cuDoubleComplex(ue, 0.0), he),
-                                     c_add(ghs, c_mul(c_mul(he, he), ghp))));
-  kt_out = fmax(0.0, horiz_ratio * k_par + (1.0 - horiz_ratio) * k_perp);
+  const double theta_air = asin(fmin(1.0, fmax(0.0, 1.0 / ne)));
+  const double theta_sub = asin(fmin(1.0, fmax(0.0, n_sub / ne)));
+  const double theta_end = 1.5707963267948966192313216916398;
+  const double s_end     = acosh(fmax(u_max / ne, 1.0001));
 
-  ks_out = 0.0;
-  if (u < n_sub - 1.0e-6) {
-    const double kz_sub = sqrt(fmax(0.0, n_sub * n_sub - u * u));
-    const double kz_er  = fmax(cuCreal(kze), 1.0e-9);
+  double loc_tot1        = 0.0;
+  double loc_air         = 0.0;
+  double loc_tot2        = 0.0;
+  double loc_sub         = 0.0;
+  double loc_wg          = 0.0;
+  double loc_spp         = 0.0;
 
-    const cuDoubleComplex e_s =
-        c_div(c_mul(c_mul(tms, phm), c_add(one, aps)), dens);
-    const cuDoubleComplex e_ph =
-        c_div(c_mul(c_mul(tmp, phm), c_sub(one, app)), denp);
-    const cuDoubleComplex e_pv =
-        c_div(c_mul(c_mul(tmp, phm), c_add(one, app)), denp);
+  const int total_u      = num_u_air + num_u_sub + num_u_wg + num_u_spp;
+  for (int idx = tid; idx < total_u; idx += blockDim.x) {
+    if (idx < num_u_air) {
+      if (theta_air > 1.0e-9) {
+        const double dth = theta_air / static_cast<double>(num_u_air);
+        const double th  = (static_cast<double>(idx) + 0.5) * dth;
+        const double u   = ne * sin(th);
+        double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
+        eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
+                          sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
+                          ks_p);
+        double t_eff_s = 0.0;
+        double t_eff_p = 0.0;
+        if (u < 1.0 - 1.0e-9) {
+          const double ca  = sqrt(fmax(0.0, 1.0 - u * u));
+          const double cs  = sqrt(fmax(0.0, 1.0 - (u / n_sub) * (u / n_sub)));
+          const double rs  = (n_sub * cs - ca) / (n_sub * cs + ca);
+          const double rp  = (cs - n_sub * ca) / (cs + n_sub * ca);
+          const double rgs = rs * rs;
+          const double rgp = rp * rp;
+          d_cplx r_ss{}, t_ss{}, r_sp{}, t_sp{};
+          half_stack_rt_dev(num_layers, sh_th, sh_nr, sh_ki, 0, +1, k0, u,
+                            false, r_ss, t_ss);
+          half_stack_rt_dev(num_layers, sh_th, sh_nr, sh_ki, 0, +1, k0, u, true,
+                            r_sp, t_sp);
+          const double rss = fmin(0.999999, fmax(0.0, c_norm(r_ss)));
+          const double rsp = fmin(0.999999, fmax(0.0, c_norm(r_sp)));
+          t_eff_s          = (1.0 - rgs) / fmax(1.0 - rgs * rss, 1.0e-9);
+          t_eff_p          = (1.0 - rgp) / fmax(1.0 - rgp * rsp, 1.0e-9);
+        }
+        loc_tot1 += kt * dth;
+        loc_air += fmin(kt, ks_s * t_eff_s + ks_p * t_eff_p) * dth;
+      }
+    } else if (idx < num_u_air + num_u_sub) {
+      if (theta_sub > theta_air + 1.0e-9) {
+        const int k = idx - num_u_air;
+        const double dth =
+            (theta_sub - theta_air) / static_cast<double>(num_u_sub);
+        const double th = theta_air + (static_cast<double>(k) + 0.5) * dth;
+        double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
+        eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
+                          sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
+                          ks_p);
+        loc_tot2 += kt * dth;
+        loc_sub += fmin(kt, ks_s + ks_p) * dth;
+      }
+    } else if (idx < num_u_air + num_u_sub + num_u_wg) {
+      if (theta_end > theta_sub + 1.0e-9) {
+        const int k = idx - num_u_air - num_u_sub;
+        const double dth =
+            (theta_end - theta_sub) / static_cast<double>(num_u_wg);
+        const double th = theta_sub + (static_cast<double>(k) + 0.5) * dth;
+        double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
+        eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
+                          sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
+                          ks_p);
+        loc_wg += kt * dth;
+      }
+    } else {
+      const int k     = idx - num_u_air - num_u_sub - num_u_wg;
+      const double ds = s_end / static_cast<double>(num_u_spp);
+      const double sv = (static_cast<double>(k) + 0.5) * ds;
+      loc_spp +=
+          eval_cps_evan_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx,
+                            num_z_pts, sh_zf, sh_zw, horiz_ratio, k0, sv) *
+          ds;
+    }
+  }
 
-    const double p_s    = (kz_sub / kz_er) * c_norm(e_s);
-    const double p_ph   = (kz_sub / kz_er) * c_norm(e_ph);
-    const double p_pv   = (kz_sub / kz_er) * c_norm(e_pv);
+  __shared__ double red_tot1[k_tmm_block_size];
+  __shared__ double red_air[k_tmm_block_size];
+  __shared__ double red_tot2[k_tmm_block_size];
+  __shared__ double red_sub[k_tmm_block_size];
+  __shared__ double red_wg[k_tmm_block_size];
+  __shared__ double red_spp[k_tmm_block_size];
 
-    const double he_n2  = fmax(c_norm(he), 1.0e-12);
-    const double f_perp = 0.75 * inv_ne * (ue * ue * ue / he_n2) * (kz_er / ne);
-    const double f_par_s = 0.375 * inv_ne * (ue / he_n2) * (kz_er / ne);
-    const double f_par_p = 0.375 * inv_ne * ue * (kz_er / ne);
+  red_tot1[tid] = loc_tot1;
+  red_air[tid]  = loc_air;
+  red_tot2[tid] = loc_tot2;
+  red_sub[tid]  = loc_sub;
+  red_wg[tid]   = loc_wg;
+  red_spp[tid]  = loc_spp;
+  __syncthreads();
 
-    const double ks_perp = f_perp * p_pv;
-    const double ks_par  = f_par_s * p_s + f_par_p * p_ph;
-    ks_out               = fmin(kt_out, fmax(0.0, horiz_ratio * ks_par +
-                                                      (1.0 - horiz_ratio) * ks_perp));
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      red_tot1[tid] += red_tot1[tid + stride];
+      red_air[tid] += red_air[tid + stride];
+      red_tot2[tid] += red_tot2[tid + stride];
+      red_sub[tid] += red_sub[tid + stride];
+      red_wg[tid] += red_wg[tid + stride];
+      red_spp[tid] += red_spp[tid + stride];
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    const double pt1     = red_tot1[0];
+    const double pa      = red_air[0];
+    const double pt2     = red_tot2[0];
+    const double ps      = red_sub[0];
+    const double pw      = red_wg[0];
+    const double psp     = red_spp[0];
+    const double pab     = fmax(0.0, (pt1 - pa) + (pt2 - ps));
+    out_purcell[lam_idx] = fmax(pt1 + pt2 + pw + psp, 1.0e-9);
+    out_air[lam_idx]     = pa;
+    out_sub[lam_idx]     = ps;
+    out_wg[lam_idx]      = pw;
+    out_spp[lam_idx]     = psp;
+    out_abs[lam_idx]     = pab;
   }
 }
 
-__device__ inline double cuda_glass_air_trans(double u, double n_sub) {
-  if (u >= 1.0 - 1.0e-7) {
-    return 0.0;
+// 3x3 linear solve with row partial pivoting (fixes P1-8 unpivoted adjugate).
+__device__ bool solve_3x3_pivoted(const double a_in[9], const double rhs_m[9],
+                                  const double rhs_v[3], bool has_upper,
+                                  double out_m[9], double out_v[3]) {
+  double lu[9];
+  for (int k = 0; k < 9; ++k) {
+    lu[k] = a_in[k];
   }
-  const double cos_air = sqrt(1.0 - u * u);
-  const double cos_sub = sqrt(1.0 - (u / n_sub) * (u / n_sub));
-  const double rs = (n_sub * cos_sub - cos_air) / (n_sub * cos_sub + cos_air);
-  const double rp = (cos_sub - n_sub * cos_air) / (cos_sub + n_sub * cos_air);
-  return 1.0 - 0.5 * (rs * rs + rp * rp);
-}
+  int piv[3] = {0, 1, 2};
 
-__global__ void
-tmm_full_4region_kernel(int num_layers, const double *thick, const double *n_re,
-                        const double *k_im, int emit_idx, double dipole_frac,
-                        double horiz_ratio, double n_sub, double n_org,
-                        double u_max, int num_lambda, const double *lambda_nm,
-                        int num_u_air, int num_u_sub, int num_u_wg,
-                        int num_u_spp, double *out_purcell, double *out_air,
-                        double *out_sub, double *out_wg, double *out_spp) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= num_lambda) {
-    return;
-  }
-
-  const double lam = lambda_nm[i];
-  const double zm  = dipole_frac * thick[emit_idx];
-  const double zp  = (1.0 - dipole_frac) * thick[emit_idx];
-
-  double p_air = 0.0, p_sub = 0.0, p_wg = 0.0, p_spp = 0.0, p_tot_air = 0.0;
-
-  // Region 1: Air outcoupling cone [0, 1)
-  {
-    const double du = 0.999 / static_cast<double>(num_u_air);
-    for (int k = 0; k < num_u_air; ++k) {
-      const double u = (static_cast<double>(k) + 0.5) * du;
-      double kt = 0.0, ks = 0.0;
-      cuda_eval_cps(num_layers, thick, n_re, k_im, emit_idx, zm, zp,
-                    horiz_ratio, lam, u, n_sub, kt, ks);
-      const double t_ga = cuda_glass_air_trans(u, n_sub);
-      p_tot_air += kt * du;
-      p_air += ks * t_ga * du;
-      p_sub += ks * (1.0 - t_ga) * du;
+  for (int col = 0; col < 3; ++col) {
+    int best       = col;
+    double best_ab = fabs(lu[col * 3 + col]);
+    for (int r = col + 1; r < 3; ++r) {
+      const double v = fabs(lu[r * 3 + col]);
+      if (v > best_ab) {
+        best_ab = v;
+        best    = r;
+      }
+    }
+    if (!isfinite(best_ab) || best_ab < 1.0e-28) {
+      return false;
+    }
+    if (best != col) {
+      const int tp = piv[col];
+      piv[col]     = piv[best];
+      piv[best]    = tp;
+      for (int c = 0; c < 3; ++c) {
+        const double tv  = lu[col * 3 + c];
+        lu[col * 3 + c]  = lu[best * 3 + c];
+        lu[best * 3 + c] = tv;
+      }
+    }
+    const double inv_d = 1.0 / lu[col * 3 + col];
+    for (int r = col + 1; r < 3; ++r) {
+      const double mult = lu[r * 3 + col] * inv_d;
+      lu[r * 3 + col]   = mult;
+      for (int c = col + 1; c < 3; ++c) {
+        lu[r * 3 + c] -= mult * lu[col * 3 + c];
+      }
     }
   }
 
-  // Region 2: Substrate mode [1, n_sub)
-  if (n_sub > 1.002 && num_u_sub > 0) {
-    const double du = (n_sub - 1.002) / static_cast<double>(num_u_sub);
-    for (int k = 0; k < num_u_sub; ++k) {
-      const double u = 1.001 + (static_cast<double>(k) + 0.5) * du;
-      double kt = 0.0, ks = 0.0;
-      cuda_eval_cps(num_layers, thick, n_re, k_im, emit_idx, zm, zp,
-                    horiz_ratio, lam, u, n_sub, kt, ks);
-      p_sub += kt * du;
-    }
-  }
+  auto apply_lu = [&](const double b[3], double x[3]) {
+    double y[3];
+    y[0] = b[piv[0]];
+    y[1] = b[piv[1]] - lu[3] * y[0];
+    y[2] = b[piv[2]] - lu[6] * y[0] - lu[7] * y[1];
+    x[2] = y[2] / lu[8];
+    x[1] = (y[1] - lu[5] * x[2]) / lu[4];
+    x[0] = (y[0] - lu[1] * x[1] - lu[2] * x[2]) / lu[0];
+  };
 
-  // Region 3: Organic waveguide mode [n_sub, n_org)
-  if (n_org > n_sub + 0.004 && num_u_wg > 0) {
-    const double du = (n_org - n_sub - 0.004) / static_cast<double>(num_u_wg);
-    for (int k = 0; k < num_u_wg; ++k) {
-      const double u = (n_sub + 0.002) + (static_cast<double>(k) + 0.5) * du;
-      double kt = 0.0, ks = 0.0;
-      cuda_eval_cps(num_layers, thick, n_re, k_im, emit_idx, zm, zp,
-                    horiz_ratio, lam, u, n_sub, kt, ks);
-      p_wg += kt * du;
-    }
-  }
-
-  // Region 4: SPP + near-field loss [n_org, u_max]
-  if (u_max > n_org + 0.002 && num_u_spp > 0) {
-    const double du = (u_max - n_org - 0.002) / static_cast<double>(num_u_spp);
-    for (int k = 0; k < num_u_spp; ++k) {
-      const double u = (n_org + 0.002) + (static_cast<double>(k) + 0.5) * du;
-      double kt = 0.0, ks = 0.0;
-      cuda_eval_cps(num_layers, thick, n_re, k_im, emit_idx, zm, zp,
-                    horiz_ratio, lam, u, n_sub, kt, ks);
-      p_spp += kt * du;
-    }
-  }
-
-  out_purcell[i] = fmax(p_tot_air + p_sub + p_wg + p_spp, 1.0e-6);
-  out_air[i]     = p_air;
-  out_sub[i]     = fmax(0.0, p_sub);
-  out_wg[i]      = p_wg;
-  out_spp[i]     = p_spp;
-}
-
-// ============================================================================
-// CUDA Batched 3x3 Block-Thomas GPU Solver (One 1D Device System per Thread)
-// ============================================================================
-__device__ bool invert_3x3(const double a[9], double inv[9]) {
-  const double c00 = a[4] * a[8] - a[5] * a[7];
-  const double c01 = -(a[3] * a[8] - a[5] * a[6]);
-  const double c02 = a[3] * a[7] - a[4] * a[6];
-  const double det = a[0] * c00 + a[1] * c01 + a[2] * c02;
-  if (fabs(det) < 1.0e-280 || !isfinite(det)) {
+  apply_lu(rhs_v, out_v);
+  if (!isfinite(out_v[0]) || !isfinite(out_v[1]) || !isfinite(out_v[2])) {
     return false;
   }
-  const double id = 1.0 / det;
-  inv[0]          = c00 * id;
-  inv[1]          = -(a[1] * a[8] - a[2] * a[7]) * id;
-  inv[2]          = (a[1] * a[5] - a[2] * a[4]) * id;
-  inv[3]          = c01 * id;
-  inv[4]          = (a[0] * a[8] - a[2] * a[6]) * id;
-  inv[5]          = -(a[0] * a[5] - a[2] * a[3]) * id;
-  inv[6]          = c02 * id;
-  inv[7]          = -(a[0] * a[7] - a[1] * a[6]) * id;
-  inv[8]          = (a[0] * a[4] - a[1] * a[3]) * id;
+
+  if (has_upper) {
+    for (int col = 0; col < 3; ++col) {
+      const double bc[3] = {rhs_m[0 * 3 + col], rhs_m[1 * 3 + col],
+                            rhs_m[2 * 3 + col]};
+      double xc[3];
+      apply_lu(bc, xc);
+      if (!isfinite(xc[0]) || !isfinite(xc[1]) || !isfinite(xc[2])) {
+        return false;
+      }
+      out_m[0 * 3 + col] = xc[0];
+      out_m[1 * 3 + col] = xc[1];
+      out_m[2 * 3 + col] = xc[2];
+    }
+  }
   return true;
 }
 
-__device__ void mat3_mul(const double a[9], const double b[9], double out[9]) {
-  for (int r = 0; r < 3; ++r) {
-    for (int c = 0; c < 3; ++c) {
-      out[r * 3 + c] = a[r * 3 + 0] * b[0 * 3 + c] +
-                       a[r * 3 + 1] * b[1 * 3 + c] +
-                       a[r * 3 + 2] * b[2 * 3 + c];
-    }
-  }
-}
-
-__device__ void mat3_vec3(const double a[9], const double v[3], double out[3]) {
-  for (int r = 0; r < 3; ++r) {
-    out[r] = a[r * 3 + 0] * v[0] + a[r * 3 + 1] * v[1] + a[r * 3 + 2] * v[2];
-  }
-}
-
-__global__ void
-batch_block_thomas_kernel(int batch_size, int n_cells, const double *lower_all,
-                          const double *diag_all, const double *upper_all,
-                          const double *rhs_all, double *c_prime_all,
-                          double *d_prime_all, double *sol_all, int *err_flag) {
+// Coalesced SoA Batched 3x3 Block-Thomas kernel (P1-8):
+//   M layout: [cell][9][batch]  -> stride-1 across adjacent threads in a warp!
+//   V layout: [cell][3][batch]  -> stride-1 across adjacent threads in a warp!
+//   status_out: [batch] (0 = OK, non-zero = singular/non-finite)
+__global__ void batch_block_thomas_soa_kernel(
+    int batch_size, int n_cells, const double *lower_soa,
+    const double *diag_soa, const double *upper_soa, const double *rhs_soa,
+    double *cp_soa, double *dp_soa, double *sol_soa, int *status_out) {
   const int b = blockIdx.x * blockDim.x + threadIdx.x;
   if (b >= batch_size) {
     return;
   }
 
-  const size_t mat_base =
-      static_cast<size_t>(b) * static_cast<size_t>(n_cells) * 9U;
-  const size_t vec_base =
-      static_cast<size_t>(b) * static_cast<size_t>(n_cells) * 3U;
+  const size_t B = static_cast<size_t>(batch_size);
+  auto load_m    = [&](const double *arr, int cell, double out[9]) {
+    const size_t base =
+        static_cast<size_t>(cell) * 9U * B + static_cast<size_t>(b);
+    for (int k = 0; k < 9; ++k) {
+      out[k] = arr[base + static_cast<size_t>(k) * B];
+    }
+  };
+  auto store_m = [&](double *arr, int cell, const double in[9]) {
+    const size_t base =
+        static_cast<size_t>(cell) * 9U * B + static_cast<size_t>(b);
+    for (int k = 0; k < 9; ++k) {
+      arr[base + static_cast<size_t>(k) * B] = in[k];
+    }
+  };
+  auto load_v = [&](const double *arr, int cell, double out[3]) {
+    const size_t base =
+        static_cast<size_t>(cell) * 3U * B + static_cast<size_t>(b);
+    for (int k = 0; k < 3; ++k) {
+      out[k] = arr[base + static_cast<size_t>(k) * B];
+    }
+  };
+  auto store_v = [&](double *arr, int cell, const double in[3]) {
+    const size_t base =
+        static_cast<size_t>(cell) * 3U * B + static_cast<size_t>(b);
+    for (int k = 0; k < 3; ++k) {
+      arr[base + static_cast<size_t>(k) * B] = in[k];
+    }
+  };
 
-  // Forward elimination sweep
-  for (int i = 0; i < n_cells; ++i) {
-    const size_t mo = mat_base + static_cast<size_t>(i) * 9U;
-    const size_t vo = vec_base + static_cast<size_t>(i) * 3U;
+  double di[9], up[9], lo[9], rv[3], cp_prev[9], dp_prev[3];
+  double cp_cur[9], dp_cur[3];
 
-    double pivot[9];
-    double mod_rhs[3];
-    if (i == 0) {
-      for (int k = 0; k < 9; ++k) {
-        pivot[k] = diag_all[mo + k];
-      }
-      for (int k = 0; k < 3; ++k) {
-        mod_rhs[k] = rhs_all[vo + k];
-      }
-    } else {
-      double l_cp[9];
-      double l_dp[3];
-      mat3_mul(&lower_all[mo], &c_prime_all[mo - 9U], l_cp);
-      mat3_vec3(&lower_all[mo], &d_prime_all[vo - 3U], l_dp);
-      for (int k = 0; k < 9; ++k) {
-        pivot[k] = diag_all[mo + k] - l_cp[k];
-      }
-      for (int k = 0; k < 3; ++k) {
-        mod_rhs[k] = rhs_all[vo + k] - l_dp[k];
-      }
+  load_m(diag_soa, 0, di);
+  load_m(upper_soa, 0, up);
+  load_v(rhs_soa, 0, rv);
+
+  if (!solve_3x3_pivoted(di, up, rv, n_cells > 1, cp_cur, dp_cur)) {
+    status_out[b] = -1;
+    return;
+  }
+  store_m(cp_soa, 0, cp_cur);
+  store_v(dp_soa, 0, dp_cur);
+
+  for (int i = 1; i < n_cells; ++i) {
+    load_m(lower_soa, i, lo);
+    load_m(diag_soa, i, di);
+    load_m(upper_soa, i, up);
+    load_v(rhs_soa, i, rv);
+    for (int k = 0; k < 9; ++k) {
+      cp_prev[k] = cp_cur[k];
+    }
+    for (int k = 0; k < 3; ++k) {
+      dp_prev[k] = dp_cur[k];
     }
 
-    double inv_p[9];
-    if (!invert_3x3(pivot, inv_p)) {
-      atomicExch(err_flag, 1);
+    double piv[9];
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        piv[r * 3 + c] = di[r * 3 + c] - (lo[r * 3 + 0] * cp_prev[0 * 3 + c] +
+                                          lo[r * 3 + 1] * cp_prev[1 * 3 + c] +
+                                          lo[r * 3 + 2] * cp_prev[2 * 3 + c]);
+      }
+      rv[r] -= (lo[r * 3 + 0] * dp_prev[0] + lo[r * 3 + 1] * dp_prev[1] +
+                lo[r * 3 + 2] * dp_prev[2]);
+    }
+    if (!solve_3x3_pivoted(piv, up, rv, i + 1 < n_cells, cp_cur, dp_cur)) {
+      status_out[b] = -(i + 1);
       return;
     }
-    if (i + 1 < n_cells) {
-      mat3_mul(inv_p, &upper_all[mo], &c_prime_all[mo]);
-    }
-    mat3_vec3(inv_p, mod_rhs, &d_prime_all[vo]);
+    store_m(cp_soa, i, cp_cur);
+    store_v(dp_soa, i, dp_cur);
   }
 
-  // Back-substitution sweep
-  {
-    const size_t last_vo = vec_base + static_cast<size_t>(n_cells - 1) * 3U;
-    for (int k = 0; k < 3; ++k) {
-      sol_all[last_vo + k] = d_prime_all[last_vo + k];
+  double x_next[3] = {dp_cur[0], dp_cur[1], dp_cur[2]};
+  store_v(sol_soa, n_cells - 1, x_next);
+
+  for (int i = n_cells - 2; i >= 0; --i) {
+    load_m(cp_soa, i, cp_cur);
+    load_v(dp_soa, i, dp_cur);
+    double x_cur[3];
+    for (int r = 0; r < 3; ++r) {
+      x_cur[r] = dp_cur[r] - (cp_cur[r * 3 + 0] * x_next[0] +
+                              cp_cur[r * 3 + 1] * x_next[1] +
+                              cp_cur[r * 3 + 2] * x_next[2]);
     }
+    store_v(sol_soa, i, x_cur);
+    x_next[0] = x_cur[0];
+    x_next[1] = x_cur[1];
+    x_next[2] = x_cur[2];
   }
-  for (int i = n_cells - 1; i > 0; --i) {
-    const size_t prev_mo = mat_base + static_cast<size_t>(i - 1) * 9U;
-    const size_t prev_vo = vec_base + static_cast<size_t>(i - 1) * 3U;
-    const size_t curr_vo = vec_base + static_cast<size_t>(i) * 3U;
-    double cp_x[3];
-    mat3_vec3(&c_prime_all[prev_mo], &sol_all[curr_vo], cp_x);
-    for (int k = 0; k < 3; ++k) {
-      sol_all[prev_vo + k] = d_prime_all[prev_vo + k] - cp_x[k];
-    }
-  }
+  status_out[b] = 0;
 }
 
 } // namespace
 
 extern "C" {
 
-int oled_sim_cuda_tmm_available(void) {
+// ---- Memory Manager CUDA C-ABI Hooks ----
+
+int oled_sim_cuda_mem_available(void) {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess) {
     return 0;
@@ -394,157 +655,324 @@ int oled_sim_cuda_tmm_available(void) {
   return count > 0 ? 1 : 0;
 }
 
-int oled_sim_cuda_tmm_spectrum(
-    int num_layers, const double *thickness_nm, const double *n_real,
-    const double *k_imag, int emit_layer_idx, double dipole_pos_frac,
-    double horiz_ratio, double n_sub, double n_org, double u_max,
-    int num_lambda, const double *lambda_nm, int num_u_air, int num_u_sub,
-    int num_u_wg, int num_u_spp, double *out_purcell, double *out_air,
-    double *out_sub, double *out_wg, double *out_spp) {
-  if (num_layers <= 0 || num_layers > k_max_opt_layers || num_lambda <= 0) {
+int oled_sim_cuda_malloc(void **ptr, size_t bytes) {
+  return (cudaMalloc(ptr, bytes) == cudaSuccess) ? 0 : -1;
+}
+
+int oled_sim_cuda_free(void *ptr) {
+  return (cudaFree(ptr) == cudaSuccess) ? 0 : -1;
+}
+
+int oled_sim_cuda_malloc_host(void **ptr, size_t bytes) {
+  return (cudaMallocHost(ptr, bytes) == cudaSuccess) ? 0 : -1;
+}
+
+int oled_sim_cuda_free_host(void *ptr) {
+  return (cudaFreeHost(ptr) == cudaSuccess) ? 0 : -1;
+}
+
+int oled_sim_cuda_memcpy_h2d(void *dst, const void *src, size_t bytes,
+                             void *stream) {
+  if (stream != nullptr) {
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice,
+                            static_cast<cudaStream_t>(stream)) == cudaSuccess)
+               ? 0
+               : -1;
+  }
+  return (cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess)
+             ? 0
+             : -1;
+}
+
+int oled_sim_cuda_memcpy_d2h(void *dst, const void *src, size_t bytes,
+                             void *stream) {
+  if (stream != nullptr) {
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost,
+                            static_cast<cudaStream_t>(stream)) == cudaSuccess)
+               ? 0
+               : -1;
+  }
+  return (cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess)
+             ? 0
+             : -1;
+}
+
+int oled_sim_cuda_memcpy_d2d(void *dst, const void *src, size_t bytes,
+                             void *stream) {
+  if (stream != nullptr) {
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice,
+                            static_cast<cudaStream_t>(stream)) == cudaSuccess)
+               ? 0
+               : -1;
+  }
+  return (cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess)
+             ? 0
+             : -1;
+}
+
+int oled_sim_cuda_stream_create(void **stream) {
+  cudaStream_t s = nullptr;
+  if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
     return -1;
   }
-  const size_t n_lay       = static_cast<size_t>(num_layers);
-  const size_t n_lam       = static_cast<size_t>(num_lambda);
-  const size_t total_elems = 3U * n_lay + 6U * n_lam;
-  const size_t lbytes      = n_lay * sizeof(double);
-  const size_t wbytes      = n_lam * sizeof(double);
+  *stream = static_cast<void *>(s);
+  return 0;
+}
 
-  double *d_arena          = nullptr;
-  if (cudaMalloc(&d_arena, total_elems * sizeof(double)) != cudaSuccess) {
+int oled_sim_cuda_stream_destroy(void *stream) {
+  if (stream == nullptr) {
+    return 0;
+  }
+  return (cudaStreamDestroy(static_cast<cudaStream_t>(stream)) == cudaSuccess)
+             ? 0
+             : -1;
+}
+
+int oled_sim_cuda_stream_sync(void *stream) {
+  if (stream == nullptr) {
+    return (cudaDeviceSynchronize() == cudaSuccess) ? 0 : -1;
+  }
+  return (cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) ==
+          cudaSuccess)
+             ? 0
+             : -1;
+}
+
+// ---- Optical TMM GPU Entry ----
+
+int oled_sim_cuda_tmm_available(void) { return oled_sim_cuda_mem_available(); }
+
+int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
+                               const double *n_real, const double *k_imag,
+                               int emit_layer_idx, int num_z_pts,
+                               const double *z_fracs, const double *z_weights,
+                               double horiz_ratio, double n_sub, double u_max,
+                               int num_lambda, const double *lambda_nm,
+                               int num_u_air, int num_u_sub, int num_u_wg,
+                               int num_u_spp, double *out_purcell,
+                               double *out_air, double *out_sub, double *out_wg,
+                               double *out_spp, double *out_abs) {
+  if (num_layers <= 2 || num_layers > k_max_opt_layers || emit_layer_idx <= 0 ||
+      emit_layer_idx >= num_layers - 1 || num_z_pts <= 0 ||
+      num_z_pts > k_max_dipoles || num_lambda <= 0 || num_u_air <= 0 ||
+      num_u_sub <= 0 || num_u_wg <= 0 || num_u_spp <= 0 || !thickness_nm ||
+      !n_real || !k_imag || !z_fracs || !z_weights || !lambda_nm ||
+      !out_purcell || !out_air || !out_sub || !out_wg || !out_spp || !out_abs) {
+    return -1;
+  }
+
+  auto &mm           = sim::base::memory_manager::instance();
+  auto stream        = static_cast<cudaStream_t>(mm.default_stream());
+  const size_t nl    = static_cast<size_t>(num_layers);
+  const size_t nz    = static_cast<size_t>(num_z_pts);
+  const size_t nw    = static_cast<size_t>(num_lambda);
+  const size_t tot   = (3U * nl + 2U * nz + 7U * nw) * sizeof(double);
+
+  size_t alloc_bytes = 0;
+  double *d_arena    = nullptr;
+  try {
+    d_arena =
+        static_cast<double *>(mm.acquire_device_scratch(tot, alloc_bytes));
+  } catch (...) {
     return -2;
   }
   auto cleanup = [&]() {
-    if (d_arena) {
-      cudaFree(d_arena);
+    if (d_arena != nullptr) {
+      mm.release_device_scratch(d_arena, alloc_bytes);
+      d_arena = nullptr;
     }
   };
 
-  double *d_th  = d_arena;
-  double *d_nr  = d_th + n_lay;
-  double *d_ki  = d_nr + n_lay;
-  double *d_lam = d_ki + n_lay;
-  double *d_pur = d_lam + n_lam;
-  double *d_air = d_pur + n_lam;
-  double *d_sub = d_air + n_lam;
-  double *d_wg  = d_sub + n_lam;
-  double *d_spp = d_wg + n_lam;
+  double *d_th    = d_arena;
+  double *d_nr    = d_th + nl;
+  double *d_ki    = d_nr + nl;
+  double *d_zf    = d_ki + nl;
+  double *d_zw    = d_zf + nz;
+  double *d_lam   = d_zw + nz;
+  double *d_pur   = d_lam + nw;
+  double *d_air   = d_pur + nw;
+  double *d_sub   = d_air + nw;
+  double *d_wg    = d_sub + nw;
+  double *d_spp   = d_wg + nw;
+  double *d_abs   = d_spp + nw;
 
-  if (cudaMemcpy(d_th, thickness_nm, lbytes, cudaMemcpyHostToDevice) !=
-          cudaSuccess ||
-      cudaMemcpy(d_nr, n_real, lbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-      cudaMemcpy(d_ki, k_imag, lbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-      cudaMemcpy(d_lam, lambda_nm, wbytes, cudaMemcpyHostToDevice) !=
-          cudaSuccess) {
-    cleanup();
-    return -2;
-  }
+  const size_t lb = nl * sizeof(double);
+  const size_t zb = nz * sizeof(double);
+  const size_t wb = nw * sizeof(double);
 
-  const int threads = 64;
-  const int blocks  = (num_lambda + threads - 1) / threads;
-  tmm_full_4region_kernel<<<blocks, threads>>>(
-      num_layers, d_th, d_nr, d_ki, emit_layer_idx, dipole_pos_frac,
-      horiz_ratio, n_sub, n_org, u_max, num_lambda, d_lam, num_u_air, num_u_sub,
-      num_u_wg, num_u_spp, d_pur, d_air, d_sub, d_wg, d_spp);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_th, thickness_nm, lb, cudaMemcpyHostToDevice, stream),
+      -2);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_nr, n_real, lb, cudaMemcpyHostToDevice, stream), -2);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_ki, k_imag, lb, cudaMemcpyHostToDevice, stream), -2);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_zf, z_fracs, zb, cudaMemcpyHostToDevice, stream), -2);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_zw, z_weights, zb, cudaMemcpyHostToDevice, stream), -2);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_lam, lambda_nm, wb, cudaMemcpyHostToDevice, stream),
+      -2);
 
-  if (cudaDeviceSynchronize() != cudaSuccess) {
-    cleanup();
-    return -3;
-  }
+  tmm_2d_4region_kernel<<<num_lambda, k_tmm_block_size, 0, stream>>>(
+      num_layers, d_th, d_nr, d_ki, emit_layer_idx, num_z_pts, d_zf, d_zw,
+      horiz_ratio, n_sub, u_max, num_lambda, d_lam, num_u_air, num_u_sub,
+      num_u_wg, num_u_spp, d_pur, d_air, d_sub, d_wg, d_spp, d_abs);
 
-  if (cudaMemcpy(out_purcell, d_pur, wbytes, cudaMemcpyDeviceToHost) !=
-          cudaSuccess ||
-      cudaMemcpy(out_air, d_air, wbytes, cudaMemcpyDeviceToHost) !=
-          cudaSuccess ||
-      cudaMemcpy(out_sub, d_sub, wbytes, cudaMemcpyDeviceToHost) !=
-          cudaSuccess ||
-      cudaMemcpy(out_wg, d_wg, wbytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
-      cudaMemcpy(out_spp, d_spp, wbytes, cudaMemcpyDeviceToHost) !=
-          cudaSuccess) {
-    cleanup();
-    return -3;
-  }
+  SIM_CUDA_CHECK(cudaGetLastError(), -3);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(out_purcell, d_pur, wb, cudaMemcpyDeviceToHost, stream),
+      -3);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(out_air, d_air, wb, cudaMemcpyDeviceToHost, stream), -3);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(out_sub, d_sub, wb, cudaMemcpyDeviceToHost, stream), -3);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(out_wg, d_wg, wb, cudaMemcpyDeviceToHost, stream), -3);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(out_spp, d_spp, wb, cudaMemcpyDeviceToHost, stream), -3);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(out_abs, d_abs, wb, cudaMemcpyDeviceToHost, stream), -3);
+  SIM_CUDA_CHECK(cudaStreamSynchronize(stream), -3);
+
   cleanup();
   return 0;
 }
 
+// ---- Coalesced SoA Batched 3x3 Block-Thomas GPU Entry ----
+
+int oled_sim_cuda_batch_block_thomas_soa(int batch_size, int n_cells,
+                                         const double *lower_soa,
+                                         const double *diag_soa,
+                                         const double *upper_soa,
+                                         const double *rhs_soa, double *sol_soa,
+                                         int *status_out) {
+  if (batch_size <= 0 || n_cells <= 0 || !lower_soa || !diag_soa ||
+      !upper_soa || !rhs_soa || !sol_soa) {
+    return -1;
+  }
+
+  auto &mm    = sim::base::memory_manager::instance();
+  auto stream = static_cast<cudaStream_t>(mm.default_stream());
+  const size_t tb =
+      static_cast<size_t>(batch_size) * static_cast<size_t>(n_cells);
+  const size_t me    = tb * 9U;
+  const size_t ve    = tb * 3U;
+  const size_t mb    = me * sizeof(double);
+  const size_t vb    = ve * sizeof(double);
+  const size_t sb    = static_cast<size_t>(batch_size) * sizeof(int);
+  const size_t tot   = (4U * me + 3U * ve) * sizeof(double) + sb + 64U;
+
+  size_t alloc_bytes = 0;
+  char *d_arena      = nullptr;
+  try {
+    d_arena = static_cast<char *>(mm.acquire_device_scratch(tot, alloc_bytes));
+  } catch (...) {
+    return -2;
+  }
+  auto cleanup = [&]() {
+    if (d_arena != nullptr) {
+      mm.release_device_scratch(d_arena, alloc_bytes);
+      d_arena = nullptr;
+    }
+  };
+
+  auto *d_base  = reinterpret_cast<double *>(d_arena);
+  double *d_lo  = d_base;
+  double *d_di  = d_lo + me;
+  double *d_up  = d_di + me;
+  double *d_cp  = d_up + me;
+  double *d_rhs = d_cp + me;
+  double *d_dp  = d_rhs + ve;
+  double *d_sol = d_dp + ve;
+  int *d_stat   = reinterpret_cast<int *>(d_sol + ve);
+
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_lo, lower_soa, mb, cudaMemcpyHostToDevice, stream), -2);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_di, diag_soa, mb, cudaMemcpyHostToDevice, stream), -2);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_up, upper_soa, mb, cudaMemcpyHostToDevice, stream), -2);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(d_rhs, rhs_soa, vb, cudaMemcpyHostToDevice, stream), -2);
+  SIM_CUDA_CHECK(cudaMemsetAsync(d_stat, 0, sb, stream), -2);
+
+  const int threads = 128;
+  const int blocks  = (batch_size + threads - 1) / threads;
+  batch_block_thomas_soa_kernel<<<blocks, threads, 0, stream>>>(
+      batch_size, n_cells, d_lo, d_di, d_up, d_rhs, d_cp, d_dp, d_sol, d_stat);
+  SIM_CUDA_CHECK(cudaGetLastError(), -3);
+
+  std::vector<int> local_status(static_cast<size_t>(batch_size), 0);
+  int *host_stat = (status_out != nullptr) ? status_out : local_status.data();
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(host_stat, d_stat, sb, cudaMemcpyDeviceToHost, stream),
+      -3);
+  SIM_CUDA_CHECK(
+      cudaMemcpyAsync(sol_soa, d_sol, vb, cudaMemcpyDeviceToHost, stream), -3);
+  SIM_CUDA_CHECK(cudaStreamSynchronize(stream), -3);
+
+  int any_err = 0;
+  for (int b = 0; b < batch_size; ++b) {
+    if (host_stat[b] != 0) {
+      any_err = -4;
+      break;
+    }
+  }
+  cleanup();
+  return any_err;
+}
+
+// Legacy AoS compatibility wrapper transposing to coalesced SoA on host.
 int oled_sim_cuda_batch_block_thomas(int batch_size, int n_cells,
                                      const double *lower_3x3,
                                      const double *diag_3x3,
                                      const double *upper_3x3,
                                      const double *rhs_3, double *sol_3) {
-  if (batch_size <= 0 || n_cells <= 0) {
+  if (batch_size <= 0 || n_cells <= 0 || !lower_3x3 || !diag_3x3 ||
+      !upper_3x3 || !rhs_3 || !sol_3) {
     return -1;
   }
-  const size_t total_blocks =
-      static_cast<size_t>(batch_size) * static_cast<size_t>(n_cells);
-  const size_t m_elems     = total_blocks * 9U;
-  const size_t v_elems     = total_blocks * 3U;
-  const size_t mbytes      = m_elems * sizeof(double);
-  const size_t vbytes      = v_elems * sizeof(double);
-  const size_t total_bytes = (4U * m_elems + 3U * v_elems) * sizeof(double) +
-                             sizeof(double); // trailing aligned slot for int
+  const size_t b = static_cast<size_t>(batch_size);
+  const size_t n = static_cast<size_t>(n_cells);
+  std::vector<double> lo_soa(n * 9U * b);
+  std::vector<double> di_soa(n * 9U * b);
+  std::vector<double> up_soa(n * 9U * b);
+  std::vector<double> rh_soa(n * 3U * b);
+  std::vector<double> so_soa(n * 3U * b);
 
-  char *d_arena = nullptr;
-  if (cudaMalloc(&d_arena, total_bytes) != cudaSuccess) {
-    return -2;
-  }
-  auto cleanup = [&]() {
-    if (d_arena) {
-      cudaFree(d_arena);
+  for (size_t b = 0; b < b; ++b) {
+    for (size_t i = 0; i < n; ++i) {
+      const size_t mo_aos = (b * n + i) * 9U;
+      const size_t vo_aos = (b * n + i) * 3U;
+      for (size_t k = 0; k < 9U; ++k) {
+        const size_t dst = (i * 9U + k) * b + b;
+        lo_soa[dst]      = lower_3x3[mo_aos + k];
+        di_soa[dst]      = diag_3x3[mo_aos + k];
+        up_soa[dst]      = upper_3x3[mo_aos + k];
+      }
+      for (size_t k = 0; k < 3U; ++k) {
+        rh_soa[(i * 3U + k) * B + b] = rhs_3[vo_aos + k];
+      }
     }
-  };
-
-  auto *d_base   = reinterpret_cast<double *>(d_arena);
-  double *d_lo   = d_base;
-  double *d_di   = d_lo + m_elems;
-  double *d_up   = d_di + m_elems;
-  double *d_cp   = d_up + m_elems;
-  double *d_rhs  = d_cp + m_elems;
-  double *d_dp   = d_rhs + v_elems;
-  double *d_sol  = d_dp + v_elems;
-  int *d_err     = reinterpret_cast<int *>(d_sol + v_elems);
-
-  const int zero = 0;
-  if (cudaMemcpy(d_lo, lower_3x3, mbytes, cudaMemcpyHostToDevice) !=
-          cudaSuccess ||
-      cudaMemcpy(d_di, diag_3x3, mbytes, cudaMemcpyHostToDevice) !=
-          cudaSuccess ||
-      cudaMemcpy(d_up, upper_3x3, mbytes, cudaMemcpyHostToDevice) !=
-          cudaSuccess ||
-      cudaMemcpy(d_rhs, rhs_3, vbytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-      cudaMemcpy(d_err, &zero, sizeof(int), cudaMemcpyHostToDevice) !=
-          cudaSuccess) {
-    cleanup();
-    return -2;
   }
 
-  const int threads = 128;
-  const int blocks  = (batch_size + threads - 1) / threads;
-  batch_block_thomas_kernel<<<blocks, threads>>>(
-      batch_size, n_cells, d_lo, d_di, d_up, d_rhs, d_cp, d_dp, d_sol, d_err);
-
-  if (cudaDeviceSynchronize() != cudaSuccess) {
-    cleanup();
-    return -3;
+  const int rc = oled_sim_cuda_batch_block_thomas_soa(
+      batch_size, n_cells, lo_soa.data(), di_soa.data(), up_soa.data(),
+      rh_soa.data(), so_soa.data(), nullptr);
+  if (rc != 0) {
+    return rc;
   }
 
-  int host_err = 0;
-  if (cudaMemcpy(&host_err, d_err, sizeof(int), cudaMemcpyDeviceToHost) !=
-      cudaSuccess) {
-    cleanup();
-    return -3;
+  for (size_t b = 0; b < b; ++b) {
+    for (size_t i = 0; i < n; ++i) {
+      const size_t vo_aos = (b * n + i) * 3U;
+      for (size_t k = 0; k < 3U; ++k) {
+        sol_3[vo_aos + k] = so_soa[(i * 3U + k) * B + b];
+      }
+    }
   }
-  if (host_err != 0) {
-    cleanup();
-    return -4;
-  }
-
-  if (cudaMemcpy(sol_3, d_sol, vbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-    cleanup();
-    return -3;
-  }
-  cleanup();
   return 0;
 }
 

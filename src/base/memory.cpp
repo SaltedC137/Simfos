@@ -10,12 +10,10 @@ namespace sim::base {
 
 namespace {
 
-void update_peak(std::atomic<std::size_t> &peak,
-                 std::size_t current) noexcept {
+void update_peak(std::atomic<std::size_t> &peak, std::size_t current) noexcept {
   std::size_t prev = peak.load(std::memory_order_relaxed);
-  while (current > prev &&
-         !peak.compare_exchange_weak(prev, current,
-                                     std::memory_order_relaxed)) {
+  while (current > prev && !peak.compare_exchange_weak(
+                               prev, current, std::memory_order_relaxed)) {
   }
 }
 
@@ -162,9 +160,8 @@ void *memory_manager::acquire_device_scratch(std::size_t bytes,
     if (best_idx < impl_->free_device_blocks.size()) {
       void *ptr       = impl_->free_device_blocks[best_idx].ptr;
       allocated_bytes = impl_->free_device_blocks[best_idx].bytes;
-      impl_->free_device_blocks.erase(
-          impl_->free_device_blocks.begin() +
-          static_cast<std::ptrdiff_t>(best_idx));
+      impl_->free_device_blocks.erase(impl_->free_device_blocks.begin() +
+                                      static_cast<std::ptrdiff_t>(best_idx));
       impl_->pool_hits.fetch_add(1, std::memory_order_relaxed);
       return ptr;
     }

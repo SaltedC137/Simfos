@@ -16,4 +16,4 @@ option(BUILD_OLED_SIM_TESTS
 option(BUILD_OLED_SIM_PYTHON
        "Build Python native extension module via pybind11" ON)
 option(BUILD_OLED_SIM_CUDA
-       "Build CUDA GPU acceleration kernels (TMM + batched Block-Thomas)" ON)
+       "Build CUDA GPU acceleration kernels (TMM + batched Block-Thomas)" OFF)

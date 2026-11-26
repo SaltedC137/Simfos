@@ -22,8 +22,8 @@ int oled_sim_cuda_batch_block_thomas_soa(int batch_size, int n_cells,
                                          const double *lower_soa,
                                          const double *diag_soa,
                                          const double *upper_soa,
-                                         const double *rhs_soa,
-                                         double *sol_soa, int *status_out);
+                                         const double *rhs_soa, double *sol_soa,
+                                         int *status_out);
 }
 
 namespace sim::linalg {
@@ -56,7 +56,8 @@ private:
 
 // Exact O(N) 3x3 Block-Thomas direct solver with non-destructive row
 // equilibration, FullPivLU pivot-ratio checking, and automatic fallback to
-// bandwidth-5 partial-pivoting LU (banded_lu_solver) on severe ill-conditioning.
+// bandwidth-5 partial-pivoting LU (banded_lu_solver) on severe
+// ill-conditioning.
 class block_tridiagonal_solver {
 public:
   void resize(std::size_t num_blocks);

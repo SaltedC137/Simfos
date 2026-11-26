@@ -49,7 +49,8 @@ namespace sim::utils {
   return (ex * (1.0 - x) - 1.0) / (den * den);
 }
 
-// Computes the log-linear interpolated turn-on voltage where y crosses target_y.
+// Computes the log-linear interpolated turn-on voltage where y crosses
+// target_y.
 [[nodiscard]] double log_linear_crossing(const std::vector<double> &x,
                                          const std::vector<double> &y,
                                          double target_y) noexcept;

@@ -18,7 +18,7 @@ public:
   // averages over the electrical recombination profile p_rec(z); otherwise
   // evaluates at the center of the emitting layer.
   [[nodiscard]] tmm_result
-  solve(const device_stack &stack, const tmm_config &cfg,
+  solve(const device_stack &stack, const tmm_config &cfg = {},
         const std::vector<double> &recomb_z_nm    = {},
         const std::vector<double> &recomb_weights = {}) const;
 

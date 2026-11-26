@@ -53,8 +53,7 @@ contact_boundary compute_contact_boundary(
   if (cfg.enable_schottky_lowering) {
     const double dz0_half = 0.5 * m.dz_m[0];
     const double dzn_half = 0.5 * m.dz_m[n - 1U];
-    const double e_anode =
-        (bc.psi_anode_hat - state[0](0)) * vt / dz0_half;
+    const double e_anode  = (bc.psi_anode_hat - state[0](0)) * vt / dz0_half;
     const double e_cathode =
         (state[n - 1U](0) - bc.psi_cathode_hat) * vt / dzn_half;
 
@@ -106,15 +105,13 @@ contact_boundary compute_contact_boundary(
       invert_eta_to_log_theta(eta_p_cathode, cn.sigma_hat, cfg.stats_mode);
 
   if (dphi_a_dpsi0 != 0.0) {
-    const double g_pa =
-        1.0 + excess_chem_potential_deriv(bc.sp_anode, c0.sigma_hat,
-                                          cfg.stats_mode);
+    const double g_pa = 1.0 + excess_chem_potential_deriv(
+                                  bc.sp_anode, c0.sigma_hat, cfg.stats_mode);
     bc.dsp_anode_dpsi0 = (dphi_a_dpsi0 / vt) / std::max(g_pa, 1.0);
   }
   if (cfg.enable_bipolar && dphi_c_dpsin1 != 0.0) {
-    const double g_nc =
-        1.0 + excess_chem_potential_deriv(bc.sn_cathode, cn.sigma_hat,
-                                          cfg.stats_mode);
+    const double g_nc = 1.0 + excess_chem_potential_deriv(
+                                  bc.sn_cathode, cn.sigma_hat, cfg.stats_mode);
     bc.dsn_cathode_dpsin1 = (dphi_c_dpsin1 / vt) / std::max(g_nc, 1.0);
   }
   return bc;
@@ -128,12 +125,12 @@ void compute_gsg_face_flux(double psi_l, double sn_l, double sp_l,
                            const scaling_context &scale, double &jn_hat_out,
                            double &jp_hat_out,
                            gsg_face_flux_derivs *derivs_out) noexcept {
-  const double vt       = scale.voltage_scale_v;
-  const double l0       = scale.length_scale_m;
-  const double hl_m     = 0.5 * dz_l_m;
-  const double hr_m     = 0.5 * dz_r_m;
-  const double hl_hat   = hl_m / l0;
-  const double hr_hat   = hr_m / l0;
+  const double vt     = scale.voltage_scale_v;
+  const double l0     = scale.length_scale_m;
+  const double hl_m   = 0.5 * dz_l_m;
+  const double hr_m   = 0.5 * dz_r_m;
+  const double hl_hat = hl_m / l0;
+  const double hr_hat = hr_m / l0;
 
   // Electric displacement continuity across dielectric interfaces:
   //   D_face = (psi_L - psi_R)*V_T / (h_L/eps_L + h_R/eps_R)
@@ -154,13 +151,10 @@ void compute_gsg_face_flux(double psi_l, double sn_l, double sp_l,
       stack.layers[static_cast<std::size_t>(cr.layer_idx)].material;
 
   auto series_conductance = [&](double mu_l_si, double mu_r_si) noexcept {
-    const double cl_hat =
-        (mu_l_si / scale.mobility_scale_m2_vs) * cl.n0_hat;
-    const double cr_hat =
-        (mu_r_si / scale.mobility_scale_m2_vs) * cr.n0_hat;
-    const double resist =
-        (hl_hat / std::max(cl_hat, 1.0e-30)) +
-        (hr_hat / std::max(cr_hat, 1.0e-30));
+    const double cl_hat = (mu_l_si / scale.mobility_scale_m2_vs) * cl.n0_hat;
+    const double cr_hat = (mu_r_si / scale.mobility_scale_m2_vs) * cr.n0_hat;
+    const double resist = (hl_hat / std::max(cl_hat, 1.0e-30)) +
+                          (hr_hat / std::max(cr_hat, 1.0e-30));
     return 1.0 / std::max(resist, 1.0e-30);
   };
 
@@ -173,12 +167,12 @@ void compute_gsg_face_flux(double psi_l, double sn_l, double sp_l,
   if (cfg.enable_bipolar) {
     const double theta_nl = std::exp(sn_l);
     const double theta_nr = std::exp(sn_r);
-    const double mu_nl = compute_mobility(
-        mat_l, true, e_l, theta_nl * mat_l.dos_sites_m3, stack.temperature_k,
-        cfg.mobility_mode);
-    const double mu_nr = compute_mobility(
-        mat_r, true, e_r, theta_nr * mat_r.dos_sites_m3, stack.temperature_k,
-        cfg.mobility_mode);
+    const double mu_nl =
+        compute_mobility(mat_l, true, e_l, theta_nl * mat_l.dos_sites_m3,
+                         stack.temperature_k, cfg.mobility_mode);
+    const double mu_nr =
+        compute_mobility(mat_r, true, e_r, theta_nr * mat_r.dos_sites_m3,
+                         stack.temperature_k, cfg.mobility_mode);
     const double cond_n = series_conductance(mu_nl, mu_nr);
 
     const double gam_nl =
@@ -239,12 +233,12 @@ void compute_gsg_face_flux(double psi_l, double sn_l, double sp_l,
   }
 
   // ---- Hole GSG flux ----
-  const double mu_pl = compute_mobility(
-      mat_l, false, e_l, theta_pl * mat_l.dos_sites_m3, stack.temperature_k,
-      cfg.mobility_mode);
-  const double mu_pr = compute_mobility(
-      mat_r, false, e_r, theta_pr * mat_r.dos_sites_m3, stack.temperature_k,
-      cfg.mobility_mode);
+  const double mu_pl =
+      compute_mobility(mat_l, false, e_l, theta_pl * mat_l.dos_sites_m3,
+                       stack.temperature_k, cfg.mobility_mode);
+  const double mu_pr =
+      compute_mobility(mat_r, false, e_r, theta_pr * mat_r.dos_sites_m3,
+                       stack.temperature_k, cfg.mobility_mode);
   const double cond_p = series_conductance(mu_pl, mu_pr);
 
   const double gam_pl =

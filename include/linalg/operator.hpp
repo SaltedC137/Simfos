@@ -26,8 +26,7 @@ public:
 
   virtual void mult(const vector &x, vector &y) const = 0;
 
-  virtual void mult_add(const vector &x, vector &y,
-                        double alpha = 1.0) const;
+  virtual void mult_add(const vector &x, vector &y, double alpha = 1.0) const;
 
 protected:
   std::size_t height_ = 0;

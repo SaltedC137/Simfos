@@ -4,11 +4,13 @@
 #include <chrono>
 #include <cmath>
 #include <complex>
+#include <utility>
 #include <vector>
 
 #include "base/constants.hpp"
+#include "base/scheduler.hpp"
 #include "solver/simulator.hpp"
-#include "utils/check.hpp"
+#include "utils/log.hpp"
 
 namespace sim {
 namespace {
@@ -20,14 +22,36 @@ struct optical_layer {
   double thickness_nm = 20.0;
 };
 
-// Ensures physical decay branch Im(kz) >= 0 (and Re(kz) >= 0 when Im == 0).
+struct dipole_sample {
+  double z_minus_nm = 10.0;
+  double z_plus_nm  = 10.0;
+  double weight     = 1.0;
+};
+
+// Branch-safe complex square root with Im(kz) >= 0 (and Re(kz) >= 0 if Im == 0)
+// avoiding catastrophic cancellation in evanescent waves.
 inline cplx safe_kz_norm(cplx n_val, double u) noexcept {
-  const cplx arg = n_val * n_val - cplx(u * u, 0.0);
-  cplx kz        = std::sqrt(arg);
-  if (kz.imag() < 0.0 || (kz.imag() == 0.0 && kz.real() < 0.0)) {
-    kz = -kz;
+  const cplx arg  = n_val * n_val - cplx(u * u, 0.0);
+  const double re = arg.real();
+  const double im = arg.imag();
+  const double r  = std::hypot(re, im);
+  double xr       = 0.0;
+  double xi       = 0.0;
+  if (re >= 0.0) {
+    xr = std::sqrt(0.5 * (r + re));
+    xi = (xr > 0.0) ? (0.5 * im / xr) : 0.0;
+  } else {
+    xi = std::sqrt(0.5 * (r - re));
+    xr = (xi > 0.0) ? (0.5 * std::abs(im) / xi) : 0.0;
+    if (im < 0.0) {
+      xi = -xi;
+    }
   }
-  return kz;
+  if (xi < 0.0 || (xi == 0.0 && xr < 0.0)) {
+    xr = -xr;
+    xi = -xi;
+  }
+  return {xr, xi};
 }
 
 inline void fresnel_rt(cplx n_a, cplx kz_a, cplx n_b, cplx kz_b, bool is_tm,
@@ -45,27 +69,31 @@ inline void fresnel_rt(cplx n_a, cplx kz_a, cplx n_b, cplx kz_b, bool is_tm,
   }
 }
 
-// Overflow-proof recursive Airy reflection/transmission from emitting layer
-// outward in direction step (-1 toward substrate, +1 toward cathode).
+// Overflow-proof recursive Airy reflection/transmission starting from
+// `start_idx` outward in direction `step` (-1 toward substrate index 0,
+// +1 toward air index N-1).
 void compute_half_stack_rt(const std::vector<optical_layer> &layers,
-                           int emit_idx, int step, double lambda_nm, double u,
+                           int start_idx, int step, double lambda_nm, double u,
                            bool is_tm, cplx &r_cum, cplx &t_cum) noexcept {
-  const double k0 = 2.0 * constants::pi / lambda_nm; // [nm^-1]
+  const double k0 = 2.0 * constants::pi / lambda_nm;
   const int end   = (step < 0) ? 0 : static_cast<int>(layers.size()) - 1;
 
   r_cum           = cplx(0.0, 0.0);
   t_cum           = cplx(1.0, 0.0);
+  if (start_idx == end) {
+    return;
+  }
 
-  // Start at outermost semi-infinite medium (index `end`) and recurse inward.
   int curr = end - step;
-  while (curr != emit_idx - step) {
+  while (curr != start_idx - step) {
     const int next    = curr + step;
     const cplx n_curr = layers[static_cast<std::size_t>(curr)].n_cplx;
     const cplx n_next = layers[static_cast<std::size_t>(next)].n_cplx;
     const cplx kz_c   = safe_kz_norm(n_curr, u);
     const cplx kz_n   = safe_kz_norm(n_next, u);
 
-    cplx r_if{}, t_if{};
+    cplx r_if{};
+    cplx t_if{};
     fresnel_rt(n_curr, kz_c, n_next, kz_n, is_tm, r_if, t_if);
 
     cplx phase_one(1.0, 0.0);
@@ -79,107 +107,256 @@ void compute_half_stack_rt(const std::vector<optical_layer> &layers,
     r_cum                = (r_if + r_cum * phase_two) / denom;
     t_cum                = (t_if * t_cum * phase_one) / denom;
 
-    if (curr == emit_idx) {
+    if (curr == start_idx) {
       break;
     }
     curr -= step;
   }
 }
 
-// Evaluates CPS power dissipation integrand K_tot and substrate-emitted flux
-// K_sub at normalized vacuum wavevector u = k_x / k_0.
-void evaluate_cps_integrand(const std::vector<optical_layer> &layers,
-                            int emit_idx, double z_minus_nm, double z_plus_nm,
-                            double horiz_ratio, double lambda_nm, double u,
-                            double n_sub, double &k_tot_out,
-                            double &k_sub_out) noexcept {
-  const double k0 = 2.0 * constants::pi / lambda_nm;
-  const cplx n_e  = layers[static_cast<std::size_t>(emit_idx)].n_cplx;
-  const double ne = std::max(n_e.real(), 1.0);
-  const double ue = u / ne;
+// Evaluates singularity-free CPS integrands for propagating angles
+// (u_e = sin(theta), du_e = cos(theta) dtheta) integrated over multi-z dipole
+// profile, reusing the half-stack reflection/transmission coefficients once.
+void evaluate_cps_propagating(const std::vector<optical_layer> &layers,
+                              int emit_idx,
+                              const std::vector<dipole_sample> &dipoles,
+                              double horiz_ratio, double lambda_nm,
+                              double theta, double n_sub, double &kt_dtheta,
+                              double &ks_s_dtheta,
+                              double &ks_p_dtheta) noexcept {
+  const double k0  = 2.0 * constants::pi / lambda_nm;
+  const cplx n_e   = layers[static_cast<std::size_t>(emit_idx)].n_cplx;
+  const double ne  = std::max(n_e.real(), 1.0);
+  const double ue  = std::sin(theta);
+  const double ce  = std::cos(theta);
+  const double u   = ne * ue;
+  const cplx kz_e  = safe_kz_norm(n_e, u);
+  const double kzr = std::max(kz_e.real(), 1.0e-12);
 
-  const cplx kz_e = safe_kz_norm(n_e, u);
-  const cplx he   = kz_e / n_e;
-  if (std::abs(he) < 1.0e-7) {
-    k_tot_out = 0.0;
-    k_sub_out = 0.0;
-    return;
-  }
-
-  cplx rm_s{}, tm_s{}, rp_s{}, tp_s{};
-  cplx rm_p{}, tm_p{}, rp_p{}, tp_p{};
+  cplx rm_s{};
+  cplx tm_s{};
+  cplx rp_s{};
+  cplx tp_s{};
+  cplx rm_p{};
+  cplx tm_p{};
+  cplx rp_p{};
+  cplx tp_p{};
   compute_half_stack_rt(layers, emit_idx, -1, lambda_nm, u, false, rm_s, tm_s);
   compute_half_stack_rt(layers, emit_idx, +1, lambda_nm, u, false, rp_s, tp_s);
   compute_half_stack_rt(layers, emit_idx, -1, lambda_nm, u, true, rm_p, tm_p);
   compute_half_stack_rt(layers, emit_idx, +1, lambda_nm, u, true, rp_p, tp_p);
 
-  const cplx ph_m  = std::exp(cplx(0.0, 1.0) * (k0 * kz_e * z_minus_nm));
-  const cplx ph_p  = std::exp(cplx(0.0, 1.0) * (k0 * kz_e * z_plus_nm));
+  const bool into_sub = (u < n_sub - 1.0e-9);
+  const double kz_sub =
+      into_sub ? std::sqrt(std::max(0.0, n_sub * n_sub - u * u)) : 0.0;
+  const double poynting_pref = into_sub ? (kz_sub / kzr) : 0.0;
 
-  const cplx am_s  = rm_s * ph_m * ph_m;
-  const cplx ap_s  = rp_s * ph_p * ph_p;
-  const cplx am_p  = rm_p * ph_m * ph_m;
-  const cplx ap_p  = rp_p * ph_p * ph_p;
+  double acc_tot             = 0.0;
+  double acc_ss              = 0.0;
+  double acc_sp              = 0.0;
 
-  const cplx den_s = cplx(1.0, 0.0) - am_s * ap_s;
-  const cplx den_p = cplx(1.0, 0.0) - am_p * ap_p;
+  for (const auto &dip : dipoles) {
+    const cplx ph_m   = std::exp(cplx(0.0, 1.0) * (k0 * kz_e * dip.z_minus_nm));
+    const cplx ph_p   = std::exp(cplx(0.0, 1.0) * (k0 * kz_e * dip.z_plus_nm));
 
-  // CPS power dissipation per unit u_e, converted to per unit u via du_e/du =
-  // 1/n_e.
-  const double inv_ne = 1.0 / ne;
-  const cplx g_perp   = ((1.0 + am_p) * (1.0 + ap_p)) / den_p;
-  const cplx g_par_s  = ((1.0 + am_s) * (1.0 + ap_s)) / den_s;
-  const cplx g_par_p  = ((1.0 - am_p) * (1.0 - ap_p)) / den_p;
+    const cplx am_s   = rm_s * ph_m * ph_m;
+    const cplx ap_s   = rp_s * ph_p * ph_p;
+    const cplx am_p   = rm_p * ph_m * ph_m;
+    const cplx ap_p   = rp_p * ph_p * ph_p;
+    const cplx den_s  = cplx(1.0, 0.0) - am_s * ap_s;
+    const cplx den_p  = cplx(1.0, 0.0) - am_p * ap_p;
 
-  const double k_perp = 1.5 * inv_ne * std::real((ue * ue * ue / he) * g_perp);
-  const double k_par =
-      0.75 * inv_ne * std::real((ue / he) * (g_par_s + he * he * g_par_p));
+    const cplx g_perp = ((1.0 + am_p) * (1.0 + ap_p)) / den_p;
+    const cplx g_par_s = ((1.0 + am_s) * (1.0 + ap_s)) / den_s;
+    const cplx g_par_p = ((1.0 - am_p) * (1.0 - ap_p)) / den_p;
 
-  k_tot_out = std::max(0.0, horiz_ratio * k_par + (1.0 - horiz_ratio) * k_perp);
+    // Exact cancellation of 1/cos(theta) against du_e = cos(theta) dtheta:
+    const double k_perp = 1.5 * ue * ue * ue * std::real(g_perp);
+    const double k_par  = 0.75 * ue * std::real(g_par_s + ce * ce * g_par_p);
+    const double kt_i =
+        std::max(0.0, horiz_ratio * k_par + (1.0 - horiz_ratio) * k_perp);
+    acc_tot += dip.weight * kt_i;
 
-  // Upward/outward Poynting power into the glass substrate (0 <= u < n_sub).
-  k_sub_out = 0.0;
-  if (u < n_sub - 1.0e-6) {
-    const double kz_sub       = std::sqrt(std::max(0.0, n_sub * n_sub - u * u));
-    const double kz_er        = std::max(kz_e.real(), 1.0e-9);
+    if (into_sub) {
+      const cplx e_out_s   = tm_s * ph_m * (cplx(1.0, 0.0) + ap_s) / den_s;
+      const cplx e_out_p_h = tm_p * ph_m * (cplx(1.0, 0.0) - ap_p) / den_p;
+      const cplx e_out_p_v = tm_p * ph_m * (cplx(1.0, 0.0) + ap_p) / den_p;
 
-    const cplx e_out_s        = tm_s * ph_m * (cplx(1.0, 0.0) + ap_s) / den_s;
-    const cplx e_out_p_h      = tm_p * ph_m * (cplx(1.0, 0.0) - ap_p) / den_p;
-    const cplx e_out_p_v      = tm_p * ph_m * (cplx(1.0, 0.0) + ap_p) / den_p;
+      const double ks_s_i =
+          horiz_ratio * 0.375 * ue * poynting_pref * std::norm(e_out_s);
+      const double ks_p_i =
+          (horiz_ratio * 0.375 * ue * ce * ce * std::norm(e_out_p_h) +
+           (1.0 - horiz_ratio) * 0.75 * ue * ue * ue * std::norm(e_out_p_v)) *
+          poynting_pref;
 
-    const double poynting_s   = (kz_sub / kz_er) * std::norm(e_out_s);
-    const double poynting_p_h = (kz_sub / kz_er) * std::norm(e_out_p_h);
-    const double poynting_p_v = (kz_sub / kz_er) * std::norm(e_out_p_v);
-
-    const double factor_perp =
-        0.75 * inv_ne * (ue * ue * ue / std::max(std::norm(he), 1.0e-12)) *
-        (kz_er / ne);
-    const double factor_par_s =
-        0.375 * inv_ne * (ue / std::max(std::norm(he), 1.0e-12)) * (kz_er / ne);
-    const double factor_par_p = 0.375 * inv_ne * ue * (kz_er / ne);
-
-    const double ks_perp      = factor_perp * poynting_p_v;
-    const double ks_par =
-        factor_par_s * poynting_s + factor_par_p * poynting_p_h;
-    k_sub_out =
-        std::max(0.0, horiz_ratio * ks_par + (1.0 - horiz_ratio) * ks_perp);
-    k_sub_out = std::min(k_sub_out, k_tot_out);
+      // Guard numerical rounding so emitted substrate power never exceeds
+      // total.
+      const double s_sum = ks_s_i + ks_p_i;
+      if (s_sum > kt_i && s_sum > 0.0) {
+        const double sc = kt_i / s_sum;
+        acc_ss += dip.weight * ks_s_i * sc;
+        acc_sp += dip.weight * ks_p_i * sc;
+      } else {
+        acc_ss += dip.weight * std::max(0.0, ks_s_i);
+        acc_sp += dip.weight * std::max(0.0, ks_p_i);
+      }
+    }
   }
+
+  kt_dtheta   = acc_tot;
+  ks_s_dtheta = acc_ss;
+  ks_p_dtheta = acc_sp;
 }
 
-// Integrates a region [a, b] using composite midpoint rule.
-template <typename fn_t>
-double integrate_midpoint(double a, double b, int num_pts, fn_t &&fn) {
-  if (b <= a || num_pts <= 0) {
-    return 0.0;
+// Singularity-free evanescent-wave CPS integrand via u_e = cosh(s),
+// du_e = sinh(s) ds, h_e = i*sinh(s) => u_e*du_e/h_e = -i*cosh(s) ds.
+double evaluate_cps_evanescent(const std::vector<optical_layer> &layers,
+                               int emit_idx,
+                               const std::vector<dipole_sample> &dipoles,
+                               double horiz_ratio, double lambda_nm,
+                               double s_var) noexcept {
+  const double k0 = 2.0 * constants::pi / lambda_nm;
+  const cplx n_e  = layers[static_cast<std::size_t>(emit_idx)].n_cplx;
+  const double ne = std::max(n_e.real(), 1.0);
+  const double ch = std::cosh(s_var);
+  const double sh = std::sinh(s_var);
+  const double u  = ne * ch;
+  const cplx kz_e = safe_kz_norm(n_e, u);
+
+  cplx rm_s{};
+  cplx tm_s{};
+  cplx rp_s{};
+  cplx tp_s{};
+  cplx rm_p{};
+  cplx tm_p{};
+  cplx rp_p{};
+  cplx tp_p{};
+  compute_half_stack_rt(layers, emit_idx, -1, lambda_nm, u, false, rm_s, tm_s);
+  compute_half_stack_rt(layers, emit_idx, +1, lambda_nm, u, false, rp_s, tp_s);
+  compute_half_stack_rt(layers, emit_idx, -1, lambda_nm, u, true, rm_p, tm_p);
+  compute_half_stack_rt(layers, emit_idx, +1, lambda_nm, u, true, rp_p, tp_p);
+
+  double acc_tot = 0.0;
+  for (const auto &dip : dipoles) {
+    const cplx ph_m   = std::exp(cplx(0.0, 1.0) * (k0 * kz_e * dip.z_minus_nm));
+    const cplx ph_p   = std::exp(cplx(0.0, 1.0) * (k0 * kz_e * dip.z_plus_nm));
+    const cplx am_s   = rm_s * ph_m * ph_m;
+    const cplx ap_s   = rp_s * ph_p * ph_p;
+    const cplx am_p   = rm_p * ph_m * ph_m;
+    const cplx ap_p   = rp_p * ph_p * ph_p;
+    const cplx den_s  = cplx(1.0, 0.0) - am_s * ap_s;
+    const cplx den_p  = cplx(1.0, 0.0) - am_p * ap_p;
+
+    const cplx g_perp = ((1.0 + am_p) * (1.0 + ap_p)) / den_p;
+    const cplx g_par_s = ((1.0 + am_s) * (1.0 + ap_s)) / den_s;
+    const cplx g_par_p = ((1.0 - am_p) * (1.0 - ap_p)) / den_p;
+
+    // Re[(-i) * g] = +Im(g), and h_e^2 = -sinh^2(s).
+    const double k_perp = 1.5 * ch * ch * ch * std::imag(g_perp);
+    const double k_par  = 0.75 * ch * std::imag(g_par_s - sh * sh * g_par_p);
+    acc_tot += dip.weight * std::max(0.0, horiz_ratio * k_par +
+                                              (1.0 - horiz_ratio) * k_perp);
   }
-  const double du = (b - a) / static_cast<double>(num_pts);
-  double sum      = 0.0;
-  for (int i = 0; i < num_pts; ++i) {
-    const double u = a + (static_cast<double>(i) + 0.5) * du;
-    sum += fn(u);
+  return acc_tot;
+}
+
+// Polarized glass-air Fresnel reflection/transmission with thick-substrate
+// incoherent Fabry-Perot multiple bounce factor:
+//   T_eff^{s,p} = T_ga^{s,p} / (1 - R_ga^{s,p} * R_stack_from_sub^{s,p}).
+void glass_air_effective_trans(const std::vector<optical_layer> &layers,
+                               double lambda_nm, double u, double n_sub,
+                               double &t_eff_s, double &t_eff_p) noexcept {
+  if (u >= 1.0 - 1.0e-9) {
+    t_eff_s = 0.0;
+    t_eff_p = 0.0;
+    return;
   }
-  return sum * du;
+  const double cos_air = std::sqrt(std::max(0.0, 1.0 - u * u));
+  const double cos_sub =
+      std::sqrt(std::max(0.0, 1.0 - (u / n_sub) * (u / n_sub)));
+  const double rs_ga =
+      (n_sub * cos_sub - cos_air) / (n_sub * cos_sub + cos_air);
+  const double rp_ga =
+      (cos_sub - n_sub * cos_air) / (cos_sub + n_sub * cos_air);
+  const double r_ga_s = rs_ga * rs_ga;
+  const double r_ga_p = rp_ga * rp_ga;
+  const double t_ga_s = 1.0 - r_ga_s;
+  const double t_ga_p = 1.0 - r_ga_p;
+
+  cplx r_sub_s{};
+  cplx t_sub_s{};
+  cplx r_sub_p{};
+  cplx t_sub_p{};
+  compute_half_stack_rt(layers, 0, +1, lambda_nm, u, false, r_sub_s, t_sub_s);
+  compute_half_stack_rt(layers, 0, +1, lambda_nm, u, true, r_sub_p, t_sub_p);
+
+  const double r_stack_s = std::clamp(std::norm(r_sub_s), 0.0, 0.999999);
+  const double r_stack_p = std::clamp(std::norm(r_sub_p), 0.0, 0.999999);
+
+  t_eff_s                = t_ga_s / std::max(1.0 - r_ga_s * r_stack_s, 1.0e-9);
+  t_eff_p                = t_ga_p / std::max(1.0 - r_ga_p * r_stack_p, 1.0e-9);
+}
+
+// Builds binned multi-z dipole quadrature samples inside the EML from the
+// electrical recombination profile. Note: recomb_weights should represent
+// cell-integrated weights (R(z_i)*dz_i) or normalized densities; if weights
+// correspond to non-uniform z_nm cells, spacing dz_i is automatically inferred.
+std::vector<dipole_sample>
+build_dipole_samples(double eml_z_start_nm, double eml_thick_nm,
+                     const std::vector<double> &recomb_z_nm,
+                     const std::vector<double> &recomb_weights, int max_z_pts) {
+  std::vector<dipole_sample> samples;
+  const int n_bins = std::clamp(max_z_pts, 1, 15);
+
+  if (recomb_z_nm.empty() || recomb_z_nm.size() != recomb_weights.size()) {
+    samples.push_back({0.5 * eml_thick_nm, 0.5 * eml_thick_nm, 1.0});
+    return samples;
+  }
+
+  std::vector<double> bin_w(static_cast<std::size_t>(n_bins), 0.0);
+  std::vector<double> bin_z(static_cast<std::size_t>(n_bins), 0.0);
+  double total_w = 0.0;
+
+  for (std::size_t i = 0; i < recomb_z_nm.size(); ++i) {
+    const double z_local = recomb_z_nm[i] - eml_z_start_nm;
+    if (z_local < 0.0 || z_local > eml_thick_nm || recomb_weights[i] <= 0.0) {
+      continue;
+    }
+    const double w = recomb_weights[i];
+    const int b    = std::clamp(
+        static_cast<int>((z_local / std::max(eml_thick_nm, 1.0e-6)) * n_bins),
+        0, n_bins - 1);
+    bin_w[static_cast<std::size_t>(b)] += w;
+    bin_z[static_cast<std::size_t>(b)] += w * z_local;
+    total_w += w;
+  }
+
+  if (total_w <= 0.0) {
+    samples.push_back({0.5 * eml_thick_nm, 0.5 * eml_thick_nm, 1.0});
+    return samples;
+  }
+
+  for (int b = 0; b < n_bins; ++b) {
+    const double wb = bin_w[static_cast<std::size_t>(b)];
+    if (wb <= 1.0e-6 * total_w) {
+      continue;
+    }
+    const double z_loc = std::clamp(bin_z[static_cast<std::size_t>(b)] / wb,
+                                    0.02 * eml_thick_nm, 0.98 * eml_thick_nm);
+    samples.push_back({z_loc, eml_thick_nm - z_loc, wb / total_w});
+  }
+  if (samples.empty()) {
+    samples.push_back({0.5 * eml_thick_nm, 0.5 * eml_thick_nm, 1.0});
+  } else {
+    double w_renorm = 0.0;
+    for (const auto &s : samples) {
+      w_renorm += s.weight;
+    }
+    for (auto &s : samples) {
+      s.weight /= w_renorm;
+    }
+  }
+  return samples;
 }
 
 } // namespace
@@ -217,9 +394,12 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
   const auto t_start = std::chrono::steady_clock::now();
   tmm_result res{};
 
-  if (stack.layers.empty() || cfg.num_wavelengths < 2) {
+  if (stack.layers.empty() || cfg.num_wavelengths < 2 || cfg.num_u_air <= 0 ||
+      cfg.num_u_substrate <= 0 || cfg.num_u_waveguide <= 0 ||
+      cfg.num_u_spp <= 0 || cfg.lambda_max_nm <= cfg.lambda_min_nm) {
     res.success = false;
-    res.message = "Invalid optical stack or wavelength grid";
+    res.message =
+        "Invalid optical stack, wavelength grid, or quadrature config";
     return res;
   }
 
@@ -250,55 +430,40 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
   const double horiz_ratio =
       std::clamp(eml_layer.material.dipole_horizontal_ratio, 0.0, 1.0);
 
-  // Build full optical stack: [Substrate, Anode, Active layers..., Cathode,
-  // Air].
+  // Build full optical stack (including optical_only layers such as 10 nm
+  // HAT-CN!): [Substrate, Anode, Layers..., Cathode, Air].
   std::vector<optical_layer> opt_layers;
-  opt_layers.reserve(stack.layers.size() + 4);
-  opt_layers.push_back(
-      {cplx(stack.substrate_n, 0.0), 0.0}); // Semi-infinite glass
+  opt_layers.reserve(stack.layers.size() + 4U);
+  opt_layers.push_back({cplx(stack.substrate_n, 0.0), 0.0});
   opt_layers.push_back(
       {cplx(stack.anode_n, stack.anode_k), stack.anode_thickness_nm});
 
-  double eml_z_start_nm = 0.0;
+  // Electrical z=0 starts at the first non-optical_only layer.
+  double elec_eml_z_start_nm = 0.0;
+  double dist_eml_to_cathode = 0.0;
   for (int i = 0; i < static_cast<int>(stack.layers.size()); ++i) {
-    if (i < eml_stack_idx) {
-      eml_z_start_nm += stack.layers[static_cast<std::size_t>(i)].thickness_nm;
-    }
     const auto &l = stack.layers[static_cast<std::size_t>(i)];
+    if (i < eml_stack_idx && !l.optical_only) {
+      elec_eml_z_start_nm += l.thickness_nm;
+    }
+    if (i > eml_stack_idx) {
+      dist_eml_to_cathode += l.thickness_nm;
+    }
     opt_layers.push_back(
         {cplx(l.material.refractive_index_n, l.material.extinction_coeff_k),
          l.thickness_nm});
   }
   opt_layers.push_back(
       {cplx(stack.cathode_n, stack.cathode_k), stack.cathode_thickness_nm});
-  opt_layers.push_back(
-      {cplx(1.0, 0.0), 0.0}); // Semi-infinite air behind cathode
+  opt_layers.push_back({cplx(1.0, 0.0), 0.0});
 
   const int emit_opt_idx    = 2 + eml_stack_idx;
-  const double eml_thick_nm = eml_layer.thickness_nm;
+  const double eml_thick_nm = std::max(eml_layer.thickness_nm, 1.0);
+  const std::vector<dipole_sample> dipoles =
+      build_dipole_samples(elec_eml_z_start_nm, eml_thick_nm, recomb_z_nm,
+                           recomb_weights, cfg.max_dipole_z_pts);
 
-  // Determine effective dipole z-position inside EML from recombination
-  // profile.
-  double dipole_frac = 0.5;
-  if (!recomb_z_nm.empty() && recomb_z_nm.size() == recomb_weights.size()) {
-    double w_sum = 0.0;
-    double z_sum = 0.0;
-    for (std::size_t i = 0; i < recomb_z_nm.size(); ++i) {
-      const double z_local = recomb_z_nm[i] - eml_z_start_nm;
-      if (z_local >= 0.0 && z_local <= eml_thick_nm &&
-          recomb_weights[i] > 0.0) {
-        w_sum += recomb_weights[i];
-        z_sum += recomb_weights[i] * z_local;
-      }
-    }
-    if (w_sum > 0.0) {
-      dipole_frac = std::clamp((z_sum / w_sum) / eml_thick_nm, 0.05, 0.95);
-    }
-  }
-  const double z_minus_nm = dipole_frac * eml_thick_nm;
-  const double z_plus_nm  = (1.0 - dipole_frac) * eml_thick_nm;
-
-  // Prepare wavelength grid and normalized Gaussian PL spectrum.
+  // Prepare wavelength grid and normalized photon-number PL spectrum s0(lam).
   const int n_lam = cfg.num_wavelengths;
   res.wavelengths_nm.resize(static_cast<std::size_t>(n_lam));
   res.pl_spectrum_norm.resize(static_cast<std::size_t>(n_lam));
@@ -323,16 +488,25 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
     }
   }
 
-  // Optional CUDA fast path when enabled & compiled with CUDA backend.
   std::vector<double> air_power_arr(static_cast<std::size_t>(n_lam), 0.0);
   std::vector<double> sub_power_arr(static_cast<std::size_t>(n_lam), 0.0);
   std::vector<double> wg_power_arr(static_cast<std::size_t>(n_lam), 0.0);
   std::vector<double> spp_power_arr(static_cast<std::size_t>(n_lam), 0.0);
+  std::vector<double> abs_power_arr(static_cast<std::size_t>(n_lam), 0.0);
 
-  const double n_sub = stack.substrate_n;
-  const double n_org =
-      std::max(eml_layer.material.refractive_index_n, n_sub + 0.05);
-  const double u_max = std::max(cfg.u_max, n_org + 0.6);
+  const double n_sub = std::max(stack.substrate_n, 1.0);
+  const double n_e   = std::max(eml_layer.material.refractive_index_n, 1.0);
+
+  // Dynamically extend u_max when emitter is close to a lossy metal cathode so
+  // high-k near-field quenching is not truncated (P1-6).
+  const double d_metal_min =
+      std::max(dist_eml_to_cathode + 0.1 * eml_thick_nm, 5.0);
+  const double u_nearfield =
+      (stack.cathode_k > 0.5)
+          ? std::min(12.0,
+                     (lambda_peak / (2.0 * constants::pi * d_metal_min)) * 3.5)
+          : 0.0;
+  const double u_max = std::max({cfg.u_max, n_e + 1.0, u_nearfield});
 
   bool used_gpu      = false;
   if (cfg.use_gpu_if_avail && oled_sim_cuda_tmm_available() != 0) {
@@ -344,148 +518,205 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
       nr_arr[idx] = opt_layers[idx].n_cplx.real();
       ki_arr[idx] = opt_layers[idx].n_cplx.imag();
     }
+    std::vector<double> z_fracs(dipoles.size());
+    std::vector<double> z_wgts(dipoles.size());
+    for (std::size_t d = 0; d < dipoles.size(); ++d) {
+      z_fracs[d] = dipoles[d].z_minus_nm / eml_thick_nm;
+      z_wgts[d]  = dipoles[d].weight;
+    }
+
     const int rc = oled_sim_cuda_tmm_spectrum(
         static_cast<int>(opt_layers.size()), th_arr.data(), nr_arr.data(),
-        ki_arr.data(), emit_opt_idx, dipole_frac, horiz_ratio, n_sub, n_org,
-        u_max, n_lam, res.wavelengths_nm.data(), cfg.num_u_air,
-        cfg.num_u_substrate, cfg.num_u_waveguide, cfg.num_u_spp,
-        res.purcell_factor.data(), air_power_arr.data(), sub_power_arr.data(),
-        wg_power_arr.data(), spp_power_arr.data());
+        ki_arr.data(), emit_opt_idx, static_cast<int>(dipoles.size()),
+        z_fracs.data(), z_wgts.data(), horiz_ratio, n_sub, u_max, n_lam,
+        res.wavelengths_nm.data(), cfg.num_u_air, cfg.num_u_substrate,
+        cfg.num_u_waveguide, cfg.num_u_spp, res.purcell_factor.data(),
+        air_power_arr.data(), sub_power_arr.data(), wg_power_arr.data(),
+        spp_power_arr.data(), abs_power_arr.data());
     if (rc == 0) {
       used_gpu = true;
       for (int i = 0; i < n_lam; ++i) {
-        const auto idx = static_cast<std::size_t>(i);
-        res.eta_out_lambda[idx] =
-            std::clamp(air_power_arr[idx] / res.purcell_factor[idx], 0.0, 1.0);
+        const auto idx          = static_cast<std::size_t>(i);
+        res.eta_out_lambda[idx] = std::clamp(
+            air_power_arr[idx] / std::max(res.purcell_factor[idx], 1.0e-12),
+            0.0, 1.0);
       }
       LOG(INFO) << "Optical TMM executed on CUDA GPU (" << n_lam
-                << " wavelengths)";
+                << " wavelengths, " << dipoles.size() << " z-points)";
     }
   }
-
-  // Glass-air Fresnel transmission factor T_glass_air(u) for 0 <= u < 1.
-  auto glass_air_trans = [&](double u) -> double {
-    if (u >= 1.0 - 1.0e-7) {
-      return 0.0;
-    }
-    const double cos_air = std::sqrt(1.0 - u * u);
-    const double cos_sub = std::sqrt(1.0 - (u / n_sub) * (u / n_sub));
-    const double rs = (n_sub * cos_sub - cos_air) / (n_sub * cos_sub + cos_air);
-    const double rp = (cos_sub - n_sub * cos_air) / (cos_sub + n_sub * cos_air);
-    return 1.0 - 0.5 * (rs * rs + rp * rp);
-  };
 
   if (!used_gpu) {
-#pragma omp parallel for schedule(static)
-    for (int i = 0; i < n_lam; ++i) {
-      const double lam        = res.wavelengths_nm[static_cast<std::size_t>(i)];
+    // Singularity-free angle boundaries in emitting layer:
+    //   theta_air = asin(min(1.0, n_e) / n_e)
+    //   theta_sub = asin(min(n_sub, n_e) / n_e)
+    //   theta_max = pi / 2 (u = n_e)
+    const double theta_air = std::asin(std::clamp(1.0 / n_e, 0.0, 1.0));
+    const double theta_sub = std::asin(std::clamp(n_sub / n_e, 0.0, 1.0));
+    const double theta_end = 0.5 * constants::pi;
+    const double s_end     = std::acosh(std::max(u_max / n_e, 1.0001));
 
-      double p_air            = 0.0;
-      double p_sub            = 0.0;
-      double p_wg             = 0.0;
-      double p_spp            = 0.0;
-      double p_tot_air_region = 0.0;
+    auto &sched            = base::task_scheduler::instance();
+    sched.parallel_for(
+        0, static_cast<std::size_t>(n_lam), [&](std::size_t idx) {
+          const double lam = res.wavelengths_nm[idx];
 
-      // Region 1: Air outcoupling cone [0, 1).
-      {
-        const double du = 0.999 / static_cast<double>(cfg.num_u_air);
-        for (int k = 0; k < cfg.num_u_air; ++k) {
-          const double u = (static_cast<double>(k) + 0.5) * du;
-          double kt      = 0.0;
-          double ks      = 0.0;
-          evaluate_cps_integrand(opt_layers, emit_opt_idx, z_minus_nm,
-                                 z_plus_nm, horiz_ratio, lam, u, n_sub, kt, ks);
-          const double t_ga = glass_air_trans(u);
-          p_tot_air_region += kt * du;
-          p_air += ks * t_ga * du;
-          p_sub += ks * (1.0 - t_ga) * du;
-        }
-      }
+          double p_tot_r1  = 0.0;
+          double p_air     = 0.0;
+          double p_tot_r2  = 0.0;
+          double p_sub     = 0.0;
+          double p_wg      = 0.0;
+          double p_spp     = 0.0;
 
-      // Region 2: Substrate trapped mode [1, n_sub).
-      p_sub += integrate_midpoint(
-          1.001, n_sub - 0.001, cfg.num_u_substrate, [&](double u) {
-            double kt = 0.0;
-            double ks = 0.0;
-            evaluate_cps_integrand(opt_layers, emit_opt_idx, z_minus_nm,
-                                   z_plus_nm, horiz_ratio, lam, u, n_sub, kt,
-                                   ks);
-            return kt;
-          });
+          // Region 1: Air outcoupling cone theta in [0, theta_air] (0 <= u <
+          // 1).
+          if (theta_air > 1.0e-9) {
+            const double dth = theta_air / static_cast<double>(cfg.num_u_air);
+            for (int k = 0; k < cfg.num_u_air; ++k) {
+              const double th = (static_cast<double>(k) + 0.5) * dth;
+              const double u  = n_e * std::sin(th);
+              double kt       = 0.0;
+              double ks_s     = 0.0;
+              double ks_p     = 0.0;
+              evaluate_cps_propagating(opt_layers, emit_opt_idx, dipoles,
+                                       horiz_ratio, lam, th, n_sub, kt, ks_s,
+                                       ks_p);
+              double t_eff_s = 0.0;
+              double t_eff_p = 0.0;
+              glass_air_effective_trans(opt_layers, lam, u, n_sub, t_eff_s,
+                                        t_eff_p);
+              const double air_k =
+                  std::min(kt, ks_s * t_eff_s + ks_p * t_eff_p);
+              p_tot_r1 += kt * dth;
+              p_air += air_k * dth;
+            }
+          }
 
-      // Region 3: Organic waveguide mode [n_sub, n_org).
-      p_wg = integrate_midpoint(
-          n_sub + 0.002, n_org - 0.002, cfg.num_u_waveguide, [&](double u) {
-            double kt = 0.0;
-            double ks = 0.0;
-            evaluate_cps_integrand(opt_layers, emit_opt_idx, z_minus_nm,
-                                   z_plus_nm, horiz_ratio, lam, u, n_sub, kt,
-                                   ks);
-            return kt;
-          });
+          // Region 2: Substrate trapped mode theta in [theta_air, theta_sub]
+          // (1 <= u < n_sub). Only power transmitted into substrate enters
+          // p_sub; the remainder (kt - ks) is electrode/stack absorption!
+          if (theta_sub > theta_air + 1.0e-9) {
+            const double dth = (theta_sub - theta_air) /
+                               static_cast<double>(cfg.num_u_substrate);
+            for (int k = 0; k < cfg.num_u_substrate; ++k) {
+              const double th =
+                  theta_air + (static_cast<double>(k) + 0.5) * dth;
+              double kt   = 0.0;
+              double ks_s = 0.0;
+              double ks_p = 0.0;
+              evaluate_cps_propagating(opt_layers, emit_opt_idx, dipoles,
+                                       horiz_ratio, lam, th, n_sub, kt, ks_s,
+                                       ks_p);
+              p_tot_r2 += kt * dth;
+              p_sub += std::min(kt, ks_s + ks_p) * dth;
+            }
+          }
 
-      // Region 4: SPP + near-field absorption [n_org, u_max].
-      p_spp = integrate_midpoint(
-          n_org + 0.002, u_max, cfg.num_u_spp, [&](double u) {
-            double kt = 0.0;
-            double ks = 0.0;
-            evaluate_cps_integrand(opt_layers, emit_opt_idx, z_minus_nm,
-                                   z_plus_nm, horiz_ratio, lam, u, n_sub, kt,
-                                   ks);
-            return kt;
-          });
+          // Region 3: Organic waveguide mode theta in [theta_sub, pi/2]
+          // (n_sub <= u < n_e).
+          if (theta_end > theta_sub + 1.0e-9) {
+            const double dth = (theta_end - theta_sub) /
+                               static_cast<double>(cfg.num_u_waveguide);
+            for (int k = 0; k < cfg.num_u_waveguide; ++k) {
+              const double th =
+                  theta_sub + (static_cast<double>(k) + 0.5) * dth;
+              double kt   = 0.0;
+              double ks_s = 0.0;
+              double ks_p = 0.0;
+              evaluate_cps_propagating(opt_layers, emit_opt_idx, dipoles,
+                                       horiz_ratio, lam, th, n_sub, kt, ks_s,
+                                       ks_p);
+              p_wg += kt * dth;
+            }
+          }
 
-      const double f_cav =
-          std::max(p_tot_air_region + p_sub + p_wg + p_spp, 1.0e-6);
-      res.purcell_factor[static_cast<std::size_t>(i)] = f_cav;
-      res.eta_out_lambda[static_cast<std::size_t>(i)] =
-          std::clamp(p_air / f_cav, 0.0, 1.0);
-      air_power_arr[static_cast<std::size_t>(i)] = p_air;
-      sub_power_arr[static_cast<std::size_t>(i)] = std::max(0.0, p_sub);
-      wg_power_arr[static_cast<std::size_t>(i)]  = p_wg;
-      spp_power_arr[static_cast<std::size_t>(i)] = p_spp;
+          // Region 4: Evanescent SPP + metal near-field quenching s in [0,
+          // s_end] (u = n_e * cosh(s) in [n_e, u_max]).
+          {
+            const double ds = s_end / static_cast<double>(cfg.num_u_spp);
+            for (int k = 0; k < cfg.num_u_spp; ++k) {
+              const double sv = (static_cast<double>(k) + 0.5) * ds;
+              p_spp += evaluate_cps_evanescent(opt_layers, emit_opt_idx,
+                                               dipoles, horiz_ratio, lam, sv) *
+                       ds;
+            }
+          }
+
+          // Exact non-overlapping energy conservation (NO double counting!):
+          //   F_cav = p_tot_r1 + p_tot_r2 + p_wg + p_spp
+          //         = p_air + p_sub + p_wg + p_spp + p_abs
+          const double p_abs =
+              std::max(0.0, (p_tot_r1 - p_air) + (p_tot_r2 - p_sub));
+          const double f_cav =
+              std::max(p_tot_r1 + p_tot_r2 + p_wg + p_spp, 1.0e-9);
+
+          res.purcell_factor[idx] = f_cav;
+          res.eta_out_lambda[idx] = std::clamp(p_air / f_cav, 0.0, 1.0);
+          air_power_arr[idx]      = p_air;
+          sub_power_arr[idx]      = p_sub;
+          wg_power_arr[idx]       = p_wg;
+          spp_power_arr[idx]      = p_spp;
+          abs_power_arr[idx]      = p_abs;
+        });
+  }
+
+  for (double fv : res.purcell_factor) {
+    if (!std::isfinite(fv)) {
+      res.success = false;
+      res.message = "Optical TMM produced non-finite Purcell factor";
+      return res;
     }
   }
-  CHECK_FINITE(res.purcell_factor[0])
-      << "Optical TMM Purcell factor must be finite";
 
-  // Spectrally integrate Purcell-renormalized PLQY, outcoupling, EL, and CIE
-  // 1931.
-  double weighted_purcell  = 0.0;
-  double weighted_plqy_cav = 0.0;
-  double weighted_air_num  = 0.0;
-  double weighted_sub_frac = 0.0;
-  double weighted_wg_frac  = 0.0;
-  double weighted_spp_frac = 0.0;
-  double el_max            = 0.0;
-  double cie_x_sum         = 0.0;
-  double cie_y_sum         = 0.0;
-  double cie_z_sum         = 0.0;
+  // Broadband Furno (PRB 85, 115205, 2012) two-pass spectral integration:
+  //   F_eff        = int s0(lam) * F(lam) dlam
+  //   Phi_PL^cav   = F_eff * q0 / (1 - q0 + F_eff * q0)
+  //   eta_out      = (int s0(lam) * P_air(lam) dlam) / F_eff
+  //   EL_photon(l) ~ s0(lam) * P_air(lam)
+  //   EL_power(l)  ~ (hc / lam) * EL_photon(lam)
+  double f_eff         = 0.0;
+  double p_air_eff     = 0.0;
+  double p_sub_eff     = 0.0;
+  double p_wg_eff      = 0.0;
+  double p_spp_eff     = 0.0;
+  double p_abs_eff     = 0.0;
+  double el_max        = 0.0;
+
+  double cie_x_sum     = 0.0;
+  double cie_y_sum     = 0.0;
+  double cie_z_sum     = 0.0;
+  double el_power_sum  = 0.0;
+  double el_photon_sum = 0.0;
+  double el_energy_num = 0.0;
 
   for (int i = 0; i < n_lam; ++i) {
-    const std::size_t idx = static_cast<std::size_t>(i);
-    const double w_pl     = res.pl_spectrum_norm[idx] * d_lam;
-    const double fcav     = res.purcell_factor[idx];
-    const double plqy_cav =
-        (fcav * plqy_free) / (1.0 + (fcav - 1.0) * plqy_free);
-    const double eta_lam      = res.eta_out_lambda[idx];
-    const double el_val       = res.pl_spectrum_norm[idx] * plqy_cav * eta_lam;
+    const auto idx    = static_cast<std::size_t>(i);
+    const double lam  = res.wavelengths_nm[idx];
+    const double w_pl = res.pl_spectrum_norm[idx] * d_lam;
 
-    res.el_spectrum_norm[idx] = el_val;
-    el_max                    = std::max(el_max, el_val);
+    f_eff += w_pl * res.purcell_factor[idx];
+    p_air_eff += w_pl * air_power_arr[idx];
+    p_sub_eff += w_pl * sub_power_arr[idx];
+    p_wg_eff += w_pl * wg_power_arr[idx];
+    p_spp_eff += w_pl * spp_power_arr[idx];
+    p_abs_eff += w_pl * abs_power_arr[idx];
 
-    weighted_purcell += w_pl * fcav;
-    weighted_plqy_cav += w_pl * plqy_cav;
-    weighted_air_num += w_pl * plqy_cav * eta_lam;
-    weighted_sub_frac += w_pl * (sub_power_arr[idx] / fcav);
-    weighted_wg_frac += w_pl * (wg_power_arr[idx] / fcav);
-    weighted_spp_frac += w_pl * (spp_power_arr[idx] / fcav);
+    const double el_photon    = res.pl_spectrum_norm[idx] * air_power_arr[idx];
+    const double e_ph_ev      = 1239.841984 / std::max(lam, 1.0);
+    const double el_power     = el_photon * e_ph_ev;
+    res.el_spectrum_norm[idx] = el_photon;
+    el_max                    = std::max(el_max, el_photon);
 
-    double xb = 0.0, yb = 0.0, zb = 0.0;
-    cie1931_xyz_bar(res.wavelengths_nm[idx], xb, yb, zb);
-    cie_x_sum += el_val * xb * d_lam;
-    cie_y_sum += el_val * yb * d_lam;
-    cie_z_sum += el_val * zb * d_lam;
+    double xb                 = 0.0;
+    double yb                 = 0.0;
+    double zb                 = 0.0;
+    cie1931_xyz_bar(lam, xb, yb, zb);
+    cie_x_sum += el_power * xb * d_lam;
+    cie_y_sum += el_power * yb * d_lam;
+    cie_z_sum += el_power * zb * d_lam;
+    el_power_sum += el_power * d_lam;
+    el_photon_sum += el_photon * d_lam;
+    el_energy_num += el_photon * e_ph_ev * d_lam;
   }
 
   if (el_max > 0.0) {
@@ -500,18 +731,28 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
     res.cie_y = cie_y_sum / xyz_tot;
   }
 
-  res.mean_purcell_factor = weighted_purcell;
-  res.cavity_plqy         = weighted_plqy_cav;
-  res.outcoupling_efficiency =
-      (weighted_plqy_cav > 0.0) ? (weighted_air_num / weighted_plqy_cav) : 0.0;
-  res.air_mode_fraction  = res.outcoupling_efficiency;
-  res.substrate_fraction = weighted_sub_frac;
-  res.waveguide_fraction = weighted_wg_frac;
-  res.spp_fraction       = weighted_spp_frac;
-  res.success            = true;
-  res.message            = "Optical TMM converged";
+  // Exact Luminous Efficacy of Radiation (LER) [lm/W] from EL power spectrum
+  // and CIE photopic V(lambda) == y_bar(lambda) with K_m = 683.002 lm/W.
+  res.luminous_efficacy_lm_w =
+      (el_power_sum > 0.0) ? (683.002 * cie_y_sum / el_power_sum) : 0.0;
+  res.mean_photon_energy_ev = (el_photon_sum > 0.0)
+                                  ? (el_energy_num / el_photon_sum)
+                                  : (1239.841984 / std::max(lambda_peak, 1.0));
 
-  const auto t_end       = std::chrono::steady_clock::now();
+  const double inv_f_eff    = (f_eff > 0.0) ? (1.0 / f_eff) : 0.0;
+  res.mean_purcell_factor   = f_eff;
+  res.cavity_plqy           = (f_eff * plqy_free) /
+                    std::max(1.0 - plqy_free + f_eff * plqy_free, 1.0e-12);
+  res.outcoupling_efficiency = std::clamp(p_air_eff * inv_f_eff, 0.0, 1.0);
+  res.air_mode_fraction      = res.outcoupling_efficiency;
+  res.substrate_fraction     = std::clamp(p_sub_eff * inv_f_eff, 0.0, 1.0);
+  res.waveguide_fraction     = std::clamp(p_wg_eff * inv_f_eff, 0.0, 1.0);
+  res.spp_fraction           = std::clamp(p_spp_eff * inv_f_eff, 0.0, 1.0);
+  res.absorption_fraction    = std::clamp(p_abs_eff * inv_f_eff, 0.0, 1.0);
+  res.success                = true;
+  res.message                = "Optical TMM converged";
+
+  const auto t_end           = std::chrono::steady_clock::now();
   res.elapsed_ms =
       std::chrono::duration<double, std::milli>(t_end - t_start).count();
   return res;

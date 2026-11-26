@@ -22,9 +22,9 @@ void gauss_fermi_log_theta_and_deriv(double eta, double sigma_hat,
                                            statistics_model mode) noexcept;
 
 // Exact derivative d(gamma)/d(log_theta) = g(theta, sigma_hat) - 1.
-[[nodiscard]] double excess_chem_potential_deriv(double log_theta,
-                                                 double sigma_hat,
-                                                 statistics_model mode) noexcept;
+[[nodiscard]] double
+excess_chem_potential_deriv(double log_theta, double sigma_hat,
+                            statistics_model mode) noexcept;
 
 [[nodiscard]] double invert_eta_to_log_theta(double target_eta,
                                              double sigma_hat,

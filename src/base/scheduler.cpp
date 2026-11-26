@@ -37,7 +37,8 @@ task_scheduler &task_scheduler::instance() noexcept {
 
 task_scheduler::task_scheduler()
     : backend_(detect_default_backend()),
-      max_threads_(std::max<std::size_t>(1U, std::thread::hardware_concurrency())) {}
+      max_threads_(
+          std::max<std::size_t>(1U, std::thread::hardware_concurrency())) {}
 
 void task_scheduler::configure(exec_backend preferred_backend,
                                std::size_t max_threads) noexcept {

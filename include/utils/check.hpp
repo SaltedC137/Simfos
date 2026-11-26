@@ -52,7 +52,7 @@ inline check_result eval_finite_check(const t &v, const char *expr) {
 } // namespace sim::utils::detail
 
 // NOLINTBEGIN(bugprone-macro-parentheses)
-#define CHECK(condition)                                                       \
+#define SIM_CHECK(condition)                                                   \
   SIM_LIKELY(static_cast<bool>(condition))                                     \
       ? static_cast<void>(0)                                                   \
       : ::sim::utils::message_voidify() &                                      \
@@ -60,6 +60,10 @@ inline check_result eval_finite_check(const t &v, const char *expr) {
                                       __FILE__, __LINE__)                      \
                     .stream()                                                  \
                 << "Check failed: " #condition " "
+
+#ifndef CHECK
+#define CHECK(condition) SIM_CHECK(condition)
+#endif
 
 #define SIM_CHECK_BINARY_IMPL(val1, val2, op_str, pred)                        \
   for (auto sim_chk_res_ = ::sim::utils::detail::eval_binary_check(            \
@@ -72,23 +76,23 @@ inline check_result eval_finite_check(const t &v, const char *expr) {
           << sim_chk_res_.msg
 
 #define CHECK_EQ(val1, val2)                                                   \
-  SIM_CHECK_BINARY_IMPL(val1, val2, "==",                                      \
-                        [](const auto &a, const auto &b) { return a == b; })
+  SIM_CHECK_BINARY_IMPL(                                                       \
+      val1, val2, "==", [](const auto &a, const auto &b) { return a == b; })
 #define CHECK_NE(val1, val2)                                                   \
-  SIM_CHECK_BINARY_IMPL(val1, val2, "!=",                                      \
-                        [](const auto &a, const auto &b) { return a != b; })
+  SIM_CHECK_BINARY_IMPL(                                                       \
+      val1, val2, "!=", [](const auto &a, const auto &b) { return a != b; })
 #define CHECK_LT(val1, val2)                                                   \
   SIM_CHECK_BINARY_IMPL(val1, val2, "<",                                       \
                         [](const auto &a, const auto &b) { return a < b; })
 #define CHECK_LE(val1, val2)                                                   \
-  SIM_CHECK_BINARY_IMPL(val1, val2, "<=",                                      \
-                        [](const auto &a, const auto &b) { return a <= b; })
+  SIM_CHECK_BINARY_IMPL(                                                       \
+      val1, val2, "<=", [](const auto &a, const auto &b) { return a <= b; })
 #define CHECK_GT(val1, val2)                                                   \
   SIM_CHECK_BINARY_IMPL(val1, val2, ">",                                       \
                         [](const auto &a, const auto &b) { return a > b; })
 #define CHECK_GE(val1, val2)                                                   \
-  SIM_CHECK_BINARY_IMPL(val1, val2, ">=",                                      \
-                        [](const auto &a, const auto &b) { return a >= b; })
+  SIM_CHECK_BINARY_IMPL(                                                       \
+      val1, val2, ">=", [](const auto &a, const auto &b) { return a >= b; })
 
 #define CHECK_FINITE(val)                                                      \
   for (auto sim_chk_res_ =                                                     \

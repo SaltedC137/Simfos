@@ -34,7 +34,7 @@ void banded_lu_solver::set(std::size_t row, std::size_t col,
   if (row > col + kl_ || col > row + ku_) {
     return;
   }
-  const std::size_t band_row = kl_ + ku_ + row - col;
+  const std::size_t band_row     = kl_ + ku_ + row - col;
   ab_[band_index(band_row, col)] = val;
 }
 
@@ -223,7 +223,7 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
     x.resize(n);
     x.zero();
   }
-  const int m         = std::max(1, std::min<int>(restart, static_cast<int>(n)));
+  const int m = std::max(1, std::min<int>(restart, static_cast<int>(n)));
   const double b_norm = std::max(b.norm_l2(), 1.0e-30);
   const double tol    = std::max(abs_tol, rel_tol * b_norm);
 
@@ -248,7 +248,7 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
     std::vector<double> cs(static_cast<std::size_t>(m), 0.0);
     std::vector<double> sn(static_cast<std::size_t>(m), 0.0);
     std::vector<double> g(static_cast<std::size_t>(m + 1), 0.0);
-    g[0] = beta;
+    g[0]      = beta;
 
     auto h_at = [&](int row, int col) -> double & {
       return h[static_cast<std::size_t>(col * (m + 1) + row)];
@@ -301,17 +301,17 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
         cs[static_cast<std::size_t>(j)] = 1.0;
         sn[static_cast<std::size_t>(j)] = 0.0;
       }
-      const double cj = cs[static_cast<std::size_t>(j)];
-      const double sj = sn[static_cast<std::size_t>(j)];
-      h_at(j, j)      = cj * a + sj * b_val;
-      h_at(j + 1, j)  = 0.0;
+      const double cj                    = cs[static_cast<std::size_t>(j)];
+      const double sj                    = sn[static_cast<std::size_t>(j)];
+      h_at(j, j)                         = cj * a + sj * b_val;
+      h_at(j + 1, j)                     = 0.0;
 
-      const double gj                  = g[static_cast<std::size_t>(j)];
-      g[static_cast<std::size_t>(j)]   = cj * gj;
+      const double gj                    = g[static_cast<std::size_t>(j)];
+      g[static_cast<std::size_t>(j)]     = cj * gj;
       g[static_cast<std::size_t>(j + 1)] = -sj * gj;
 
-      k_done          = j + 1;
-      res.iterations  = total_iters;
+      k_done                             = j + 1;
+      res.iterations                     = total_iters;
       res.final_resid = std::abs(g[static_cast<std::size_t>(j + 1)]);
       if (res.final_resid <= tol) {
         break;

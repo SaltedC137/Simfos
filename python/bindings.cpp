@@ -1,14 +1,33 @@
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include "io/datainterface.hpp"
-#include "solver/simulator.hpp"
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+#include "osim.hpp"
 
 namespace py = pybind11;
 
+namespace {
+
+// Zero-copy NumPy array returning ownership via py::capsule (P1-12).
+py::array_t<double> vector_to_numpy_zerocopy(std::vector<double> vec) {
+  auto *heap_vec = new std::vector<double>(std::move(vec));
+  py::capsule free_when_done(heap_vec, [](void *ptr) {
+    delete static_cast<std::vector<double> *>(ptr);
+  });
+  return py::array_t<double>({static_cast<py::ssize_t>(heap_vec->size())},
+                             {static_cast<py::ssize_t>(sizeof(double))},
+                             heap_vec->data(), free_when_done);
+}
+
+} // namespace
+
 PYBIND11_MODULE(oled_simulator_cpp, m) {
-  m.doc() = "High-performance C++20 M9 OLED Drift-Diffusion, Optical TMM & "
-            "Parameter Inversion solver";
+  m.doc() = "High-performance C++20/CUDA M9 OLED Drift-Diffusion, Optical TMM "
+            "& Parameter Inversion solver";
 
   py::enum_<sim::layer_role>(m, "layer_role")
       .value("anode", sim::layer_role::anode)
@@ -22,6 +41,11 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .value("cathode", sim::layer_role::cathode)
       .value("unknown", sim::layer_role::unknown);
 
+  py::enum_<sim::emitter_type>(m, "emitter_type")
+      .value("fluorescence", sim::emitter_type::fluorescence)
+      .value("tadf", sim::emitter_type::tadf)
+      .value("phosphorescence", sim::emitter_type::phosphorescence);
+
   py::enum_<sim::mobility_model>(m, "mobility_model")
       .value("constant", sim::mobility_model::constant)
       .value("poole_frenkel", sim::mobility_model::poole_frenkel)
@@ -31,6 +55,12 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .value("boltzmann", sim::statistics_model::boltzmann)
       .value("gauss_fermi", sim::statistics_model::gauss_fermi);
 
+  py::enum_<sim::mesh_grading_mode>(m, "mesh_grading_mode")
+      .value("uniform", sim::mesh_grading_mode::uniform)
+      .value("tanh_interface", sim::mesh_grading_mode::tanh_interface)
+      .value("geometric_interface", sim::mesh_grading_mode::geometric_interface)
+      .value("debye_adaptive", sim::mesh_grading_mode::debye_adaptive);
+
   py::enum_<sim::solver_status>(m, "solver_status")
       .value("converged", sim::solver_status::converged)
       .value("max_iterations", sim::solver_status::max_iterations)
@@ -38,12 +68,21 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .value("cancelled", sim::solver_status::cancelled)
       .value("invalid_input", sim::solver_status::invalid_input);
 
+  py::class_<sim::base::cancel_token>(m, "cancel_token")
+      .def(py::init<>())
+      .def("request_cancel", &sim::base::cancel_token::request_cancel)
+      .def("reset", &sim::base::cancel_token::reset)
+      .def("is_cancelled", &sim::base::cancel_token::is_cancelled);
+
   py::class_<sim::material_params>(m, "material_params")
       .def(py::init<>())
       .def_readwrite("name", &sim::material_params::name)
       .def_readwrite("role", &sim::material_params::role)
+      .def_readwrite("emitter_kind", &sim::material_params::emitter_kind)
       .def_readwrite("homo_ev", &sim::material_params::homo_ev)
       .def_readwrite("lumo_ev", &sim::material_params::lumo_ev)
+      .def_readwrite("work_function_ev",
+                     &sim::material_params::work_function_ev)
       .def_readwrite("mu_h_m2_vs", &sim::material_params::mu_h_m2_vs)
       .def_readwrite("mu_e_m2_vs", &sim::material_params::mu_e_m2_vs)
       .def_readwrite("pf_beta_h", &sim::material_params::pf_beta_h)
@@ -52,6 +91,9 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
                      &sim::material_params::relative_permittivity)
       .def_readwrite("dos_sites_m3", &sim::material_params::dos_sites_m3)
       .def_readwrite("dos_sigma_ev", &sim::material_params::dos_sigma_ev)
+      .def_readwrite("doping_net_m3", &sim::material_params::doping_net_m3)
+      .def_readwrite("doping_wt_percent",
+                     &sim::material_params::doping_wt_percent)
       .def_readwrite("langevin_prefactor",
                      &sim::material_params::langevin_prefactor)
       .def_readwrite("refractive_index_n",
@@ -73,7 +115,8 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def_readwrite("role", &sim::layer_spec::role)
       .def_readwrite("thickness_nm", &sim::layer_spec::thickness_nm)
       .def_readwrite("material", &sim::layer_spec::material)
-      .def_readwrite("is_emitting", &sim::layer_spec::is_emitting);
+      .def_readwrite("is_emitting", &sim::layer_spec::is_emitting)
+      .def_readwrite("optical_only", &sim::layer_spec::optical_only);
 
   py::class_<sim::device_stack>(m, "device_stack")
       .def(py::init<>())
@@ -83,26 +126,78 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
                      &sim::device_stack::anode_work_func_ev)
       .def_readwrite("cathode_work_func_ev",
                      &sim::device_stack::cathode_work_func_ev)
+      .def_readwrite("substrate_n", &sim::device_stack::substrate_n)
+      .def_readwrite("anode_n", &sim::device_stack::anode_n)
+      .def_readwrite("anode_k", &sim::device_stack::anode_k)
+      .def_readwrite("anode_thickness_nm",
+                     &sim::device_stack::anode_thickness_nm)
+      .def_readwrite("cathode_n", &sim::device_stack::cathode_n)
+      .def_readwrite("cathode_k", &sim::device_stack::cathode_k)
+      .def_readwrite("cathode_thickness_nm",
+                     &sim::device_stack::cathode_thickness_nm)
       .def_readwrite("layers", &sim::device_stack::layers);
 
   py::class_<sim::dd_config>(m, "dd_config")
       .def(py::init<>())
       .def_readwrite("mobility_mode", &sim::dd_config::mobility_mode)
       .def_readwrite("stats_mode", &sim::dd_config::stats_mode)
+      .def_readwrite("mesh_mode", &sim::dd_config::mesh_mode)
       .def_readwrite("enable_bipolar", &sim::dd_config::enable_bipolar)
       .def_readwrite("enable_recomb", &sim::dd_config::enable_recomb)
+      .def_readwrite("enable_schottky_lowering",
+                     &sim::dd_config::enable_schottky_lowering)
+      .def_readwrite("use_analytic_jacobian",
+                     &sim::dd_config::use_analytic_jacobian)
+      .def_readwrite("min_mesh_step_nm", &sim::dd_config::min_mesh_step_nm)
+      .def_readwrite("max_mesh_step_nm", &sim::dd_config::max_mesh_step_nm)
+      .def_readwrite("max_grading_ratio", &sim::dd_config::max_grading_ratio)
+      .def_readwrite("min_cells_per_layer",
+                     &sim::dd_config::min_cells_per_layer)
+      .def_readwrite("max_newton_iters", &sim::dd_config::max_newton_iters)
       .def_readwrite("v_start_v", &sim::dd_config::v_start_v)
       .def_readwrite("v_end_v", &sim::dd_config::v_end_v)
-      .def_readwrite("v_step_v", &sim::dd_config::v_step_v);
+      .def_readwrite("v_step_v", &sim::dd_config::v_step_v)
+      .def_readwrite("min_v_step_v", &sim::dd_config::min_v_step_v)
+      .def_readwrite("von_luminance_cd_m2",
+                     &sim::dd_config::von_luminance_cd_m2)
+      .def("attach_cancel_token",
+           [](sim::dd_config &cfg, sim::base::cancel_token &tok) {
+             cfg.cancel_flag = tok.raw_flag();
+           });
 
   py::class_<sim::tmm_config>(m, "tmm_config")
       .def(py::init<>())
-      .def_readwrite("num_wavelengths", &sim::tmm_config::num_wavelengths);
+      .def_readwrite("lambda_min_nm", &sim::tmm_config::lambda_min_nm)
+      .def_readwrite("lambda_max_nm", &sim::tmm_config::lambda_max_nm)
+      .def_readwrite("num_wavelengths", &sim::tmm_config::num_wavelengths)
+      .def_readwrite("num_u_air", &sim::tmm_config::num_u_air)
+      .def_readwrite("num_u_substrate", &sim::tmm_config::num_u_substrate)
+      .def_readwrite("num_u_waveguide", &sim::tmm_config::num_u_waveguide)
+      .def_readwrite("num_u_spp", &sim::tmm_config::num_u_spp)
+      .def_readwrite("u_max", &sim::tmm_config::u_max)
+      .def_readwrite("max_dipole_z_pts", &sim::tmm_config::max_dipole_z_pts)
+      .def_readwrite("use_gpu_if_avail", &sim::tmm_config::use_gpu_if_avail);
 
   py::class_<sim::exciton_params>(m, "exciton_params")
       .def(py::init<>())
+      .def_readwrite("emitter_kind", &sim::exciton_params::emitter_kind)
+      .def_readwrite("kr_s_inv_s", &sim::exciton_params::kr_s_inv_s)
+      .def_readwrite("knr_s_inv_s", &sim::exciton_params::knr_s_inv_s)
+      .def_readwrite("k_isc_inv_s", &sim::exciton_params::k_isc_inv_s)
+      .def_readwrite("kr_t_inv_s", &sim::exciton_params::kr_t_inv_s)
+      .def_readwrite("knr_t_inv_s", &sim::exciton_params::knr_t_inv_s)
       .def_readwrite("k_tta_m3_s", &sim::exciton_params::k_tta_m3_s)
-      .def_readwrite("delta_est_ev", &sim::exciton_params::delta_est_ev);
+      .def_readwrite("k_tpa_m3_s", &sim::exciton_params::k_tpa_m3_s)
+      .def_readwrite("k_sta_m3_s", &sim::exciton_params::k_sta_m3_s)
+      .def_readwrite("k_spa_m3_s", &sim::exciton_params::k_spa_m3_s)
+      .def_readwrite("tta_singlet_fraction",
+                     &sim::exciton_params::tta_singlet_fraction)
+      .def_readwrite("delta_est_ev", &sim::exciton_params::delta_est_ev)
+      .def_readwrite("temperature_k", &sim::exciton_params::temperature_k)
+      .def_readwrite("is_phosphorescent",
+                     &sim::exciton_params::is_phosphorescent)
+      .def_readwrite("anchor_rates_to_plqy",
+                     &sim::exciton_params::anchor_rates_to_plqy);
 
   py::class_<sim::experimental_target>(m, "experimental_target")
       .def(py::init<>())
@@ -113,13 +208,27 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def_readwrite("eqe_1000_exp_pct",
                      &sim::experimental_target::eqe_1000_exp_pct)
       .def_readwrite("cie_x_exp", &sim::experimental_target::cie_x_exp)
-      .def_readwrite("cie_y_exp", &sim::experimental_target::cie_y_exp);
+      .def_readwrite("cie_y_exp", &sim::experimental_target::cie_y_exp)
+      .def_readwrite("jv_exp_v_ma_cm2",
+                     &sim::experimental_target::jv_exp_v_ma_cm2);
 
   py::class_<sim::inversion_config>(m, "inversion_config")
       .def(py::init<>())
       .def_readwrite("max_evaluations", &sim::inversion_config::max_evaluations)
       .def_readwrite("num_restarts", &sim::inversion_config::num_restarts)
-      .def_readwrite("loss_tol", &sim::inversion_config::loss_tol);
+      .def_readwrite("loss_tol", &sim::inversion_config::loss_tol)
+      .def_readwrite("simplex_tol", &sim::inversion_config::simplex_tol)
+      .def_readwrite("map_prior_reg", &sim::inversion_config::map_prior_reg)
+      .def_readwrite("log10_mu_h_min", &sim::inversion_config::log10_mu_h_min)
+      .def_readwrite("log10_mu_h_max", &sim::inversion_config::log10_mu_h_max)
+      .def_readwrite("log10_mu_e_min", &sim::inversion_config::log10_mu_e_min)
+      .def_readwrite("log10_mu_e_max", &sim::inversion_config::log10_mu_e_max)
+      .def_readwrite("log10_eta_min", &sim::inversion_config::log10_eta_min)
+      .def_readwrite("log10_eta_max", &sim::inversion_config::log10_eta_max)
+      .def_readwrite("log10_ktta_min", &sim::inversion_config::log10_ktta_min)
+      .def_readwrite("log10_ktta_max", &sim::inversion_config::log10_ktta_max)
+      .def_readwrite("plqy_min", &sim::inversion_config::plqy_min)
+      .def_readwrite("plqy_max", &sim::inversion_config::plqy_max);
 
   py::class_<sim::prior_material_library>(m, "prior_material_library")
       .def(py::init<>())
@@ -147,6 +256,63 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
             return sim::to_json_string(res, -1);
           },
           py::call_guard<py::gil_scoped_release>(), py::arg("stack"),
+          py::arg("dd_cfg")     = sim::dd_config{},
+          py::arg("tmm_cfg")    = sim::tmm_config{},
+          py::arg("exc_params") = sim::exciton_params{})
+      .def(
+          "run_full_simulation_arrays",
+          [](const sim::oled_simulator &self, const sim::device_stack &stack,
+             const sim::dd_config &dd_cfg, const sim::tmm_config &tmm_cfg,
+             const sim::exciton_params &exc_params) {
+            sim::simulation_result res;
+            {
+              py::gil_scoped_release release;
+              res =
+                  self.run_full_simulation(stack, dd_cfg, tmm_cfg, exc_params);
+            }
+            py::dict d;
+            d["success"]         = res.success;
+            d["eqe_max_percent"] = res.eqe_max_percent;
+            d["von_v"]           = res.von_v;
+            d["cie_x"]           = res.cie_x;
+            d["cie_y"]           = res.cie_y;
+            d["z_nm"]            = vector_to_numpy_zerocopy(
+                std::move(res.electrical.final_state.z_nm));
+            d["potential_v"] = vector_to_numpy_zerocopy(
+                std::move(res.electrical.final_state.potential_v));
+            d["electron_density_m3"] = vector_to_numpy_zerocopy(
+                std::move(res.electrical.final_state.electron_density_m3));
+            d["hole_density_m3"] = vector_to_numpy_zerocopy(
+                std::move(res.electrical.final_state.hole_density_m3));
+            d["recomb_rate_m3_s"] = vector_to_numpy_zerocopy(
+                std::move(res.electrical.final_state.recomb_rate_m3_s));
+            d["wavelengths_nm"] =
+                vector_to_numpy_zerocopy(std::move(res.optical.wavelengths_nm));
+            d["el_spectrum_norm"] = vector_to_numpy_zerocopy(
+                std::move(res.optical.el_spectrum_norm));
+            d["purcell_factor"] =
+                vector_to_numpy_zerocopy(std::move(res.optical.purcell_factor));
+            return d;
+          },
+          py::arg("stack"), py::arg("dd_cfg") = sim::dd_config{},
+          py::arg("tmm_cfg")    = sim::tmm_config{},
+          py::arg("exc_params") = sim::exciton_params{})
+      .def(
+          "run_batch_simulation_json",
+          [](const sim::oled_simulator &self,
+             const std::vector<sim::device_stack> &stacks,
+             const sim::dd_config &dd_cfg, const sim::tmm_config &tmm_cfg,
+             const sim::exciton_params &exc_params) {
+            const auto results =
+                self.run_batch_simulation(stacks, dd_cfg, tmm_cfg, exc_params);
+            std::vector<std::string> out;
+            out.reserve(results.size());
+            for (const auto &r : results) {
+              out.push_back(sim::to_json_string(r, -1));
+            }
+            return out;
+          },
+          py::call_guard<py::gil_scoped_release>(), py::arg("stacks"),
           py::arg("dd_cfg")     = sim::dd_config{},
           py::arg("tmm_cfg")    = sim::tmm_config{},
           py::arg("exc_params") = sim::exciton_params{})
@@ -186,8 +352,8 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
         sim::oled_simulator engine;
         if (invert) {
           sim::inversion_config inv_cfg{};
-          inv_cfg.max_evaluations = 45;
-          inv_cfg.num_restarts    = 2;
+          inv_cfg.max_evaluations = 80;
+          inv_cfg.num_restarts    = 3;
           return sim::to_json_string(
               engine.invert_literature_device(bundle->stack, bundle->target,
                                               dd_cfg, {}, {}, inv_cfg),

@@ -8,8 +8,7 @@
 
 namespace sim::linalg {
 
-void linear_operator::mult_add(const vector &x, vector &y,
-                               double alpha) const {
+void linear_operator::mult_add(const vector &x, vector &y, double alpha) const {
   vector tmp(height_);
   mult(x, tmp);
   y.axpy(alpha, tmp);
@@ -64,7 +63,7 @@ void qfunction_operator::mult(const vector &x, vector &y) const {
   const double *pq = (qdata_stride_ > 0) ? qdata_.host_read() : nullptr;
   double *py       = y.host_write();
 
-  auto &sched = base::task_scheduler::instance();
+  auto &sched      = base::task_scheduler::instance();
   sched.parallel_for(0, num_qpts_, [&](std::size_t q) {
     const double *u_q = px + q * comp_in_;
     const double *d_q = (pq != nullptr) ? (pq + q * qdata_stride_) : nullptr;

@@ -25,9 +25,9 @@ public:
 
   [[nodiscard]] std::size_t size() const noexcept { return materials_.size(); }
 
-private:
-  static std::string normalize_key(const std::string &name);
+  [[nodiscard]] static std::string normalize_key(const std::string &name);
 
+private:
   std::vector<material_params> materials_;
   std::unordered_map<std::string, std::size_t> name_index_;
 };

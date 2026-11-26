@@ -49,13 +49,12 @@ std::vector<double> build_geometric_layer_widths(double thick_m, double h_left,
     widths.push_back(w);
   }
   if (rem > 0.0) {
-    const double ref_h =
-        (!left_w.empty() && !right_w.empty())
-            ? 0.5 * (left_w.back() + right_w.back())
-            : hmax;
+    const double ref_h = (!left_w.empty() && !right_w.empty())
+                             ? 0.5 * (left_w.back() + right_w.back())
+                             : hmax;
     if (rem > 1.35 * ref_h) {
-      const int n_mid =
-          std::max(2, static_cast<int>(std::ceil(rem / std::max(ref_h, 1.0e-12))));
+      const int n_mid = std::max(
+          2, static_cast<int>(std::ceil(rem / std::max(ref_h, 1.0e-12))));
       const double hm = rem / static_cast<double>(n_mid);
       for (int k = 0; k < n_mid; ++k) {
         widths.push_back(hm);
@@ -251,7 +250,8 @@ mesh_1d build_heterojunction_mesh(const device_stack &stack,
   const std::size_t n_act = active_indices.size();
   std::vector<double> layer_h_edge(n_act, h_min_m);
   for (std::size_t a = 0; a < n_act; ++a) {
-    const auto &layer    = stack.layers[static_cast<std::size_t>(active_indices[a])];
+    const auto &layer =
+        stack.layers[static_cast<std::size_t>(active_indices[a])];
     const double thick_m = layer.thickness_nm * constants::nm_to_m;
     if (thick_m <= 0.0) {
       throw std::invalid_argument("Layer thickness must be strictly positive");
@@ -266,7 +266,8 @@ mesh_1d build_heterojunction_mesh(const device_stack &stack,
     } else if (cfg.mesh_mode == mesh_grading_mode::uniform) {
       h_target = std::min(h_max_m, thick_m / static_cast<double>(min_cells));
     }
-    layer_h_edge[a] = std::min(h_target, thick_m / static_cast<double>(min_cells));
+    layer_h_edge[a] =
+        std::min(h_target, thick_m / static_cast<double>(min_cells));
   }
 
   for (std::size_t a = 0; a < n_act; ++a) {
@@ -274,18 +275,18 @@ mesh_1d build_heterojunction_mesh(const device_stack &stack,
     const auto &layer    = stack.layers[static_cast<std::size_t>(layer_idx)];
     const double thick_m = layer.thickness_nm * constants::nm_to_m;
 
-    const double h_left =
-        (a > 0U) ? std::min(layer_h_edge[a], layer_h_edge[a - 1U])
-                 : layer_h_edge[a];
-    const double h_right =
-        (a + 1U < n_act) ? std::min(layer_h_edge[a], layer_h_edge[a + 1U])
-                         : layer_h_edge[a];
+    const double h_left  = (a > 0U)
+                               ? std::min(layer_h_edge[a], layer_h_edge[a - 1U])
+                               : layer_h_edge[a];
+    const double h_right = (a + 1U < n_act)
+                               ? std::min(layer_h_edge[a], layer_h_edge[a + 1U])
+                               : layer_h_edge[a];
 
     std::vector<double> layer_widths;
     if (cfg.mesh_mode == mesh_grading_mode::uniform) {
-      const double h_u =
-          std::max(std::min({h_max_m, h_left * max_grading, h_right * max_grading}),
-                   h_min_m * 0.5);
+      const double h_u = std::max(
+          std::min({h_max_m, h_left * max_grading, h_right * max_grading}),
+          h_min_m * 0.5);
       const int n_cells = std::clamp(
           static_cast<int>(std::ceil(thick_m / std::max(h_u, 1.0e-12))),
           min_cells, k_max_cells_per_layer);
@@ -293,9 +294,8 @@ mesh_1d build_heterojunction_mesh(const device_stack &stack,
                           thick_m / static_cast<double>(n_cells));
     } else if (cfg.mesh_mode == mesh_grading_mode::geometric_interface ||
                cfg.mesh_mode == mesh_grading_mode::debye_adaptive) {
-      layer_widths = build_geometric_layer_widths(thick_m, h_left, h_right,
-                                                  h_max_m, max_grading,
-                                                  min_cells);
+      layer_widths = build_geometric_layer_widths(
+          thick_m, h_left, h_right, h_max_m, max_grading, min_cells);
     } else {
       // tanh_interface smooth clustering with grading-ratio smoothing.
       const double h_edge_eff = std::min(h_left, h_right);
@@ -362,8 +362,7 @@ mesh_1d refine_mesh_around_zone(const mesh_1d &base_mesh, double z_center_m,
     const double dz     = base_mesh.dz_m[i];
     const bool overlaps = (cell_r >= z_lo && cell_l <= z_hi);
     if (overlaps && dz > step_m * 1.15) {
-      subdiv[i] =
-          std::clamp(static_cast<int>(std::ceil(dz / step_m)), 2, 16);
+      subdiv[i] = std::clamp(static_cast<int>(std::ceil(dz / step_m)), 2, 16);
     }
   }
 

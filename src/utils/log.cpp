@@ -97,11 +97,11 @@ log_level get_log_level() noexcept {
 
 log_message::log_message(log_level level, const char *file, int line)
     : level_(level) {
-  const auto now       = std::chrono::system_clock::now();
-  const auto now_time  = std::chrono::system_clock::to_time_t(now);
-  const auto now_ms    = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             now.time_since_epoch()) %
-                         1000;
+  const auto now      = std::chrono::system_clock::now();
+  const auto now_time = std::chrono::system_clock::to_time_t(now);
+  const auto now_ms   = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          now.time_since_epoch()) %
+                      1000;
 
   std::tm local_tm{};
 #if defined(_WIN32)
@@ -111,8 +111,9 @@ log_message::log_message(log_level level, const char *file, int line)
 #endif
 
   const char *reset = stderr_supports_color() ? "\033[0m" : "";
-  stream_ << level_to_color(level) << "[" << std::put_time(&local_tm, "%H:%M:%S")
-          << "." << std::setfill('0') << std::setw(3) << now_ms.count() << "]"
+  stream_ << level_to_color(level) << "["
+          << std::put_time(&local_tm, "%H:%M:%S") << "." << std::setfill('0')
+          << std::setw(3) << now_ms.count() << "]"
           << "[" << level_to_string(level) << "]"
           << "[T" << std::this_thread::get_id() << "]"
           << "[" << extract_filename(file) << ":" << line << "] " << reset;

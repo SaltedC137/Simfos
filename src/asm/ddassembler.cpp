@@ -22,7 +22,7 @@ double cell_electric_field_v_m(const dd_system_workspace &ws,
   const auto &ci      = ws.cells[i];
   const double inv_ei = 1.0 / std::max(ci.eps_r, 1.0);
 
-  double e_left = 0.0;
+  double e_left       = 0.0;
   if (i == 0U) {
     e_left = (bc.psi_anode_hat - state[0](0)) * vt / (0.5 * ws.grid.dz_m[0]);
   } else {
@@ -71,16 +71,16 @@ dd_system_workspace dd_assembler::create_workspace(const device_stack &stack,
         {max_mu, layer.material.mu_h_m2_vs, layer.material.mu_e_m2_vs});
   }
 
-  ws.scale  = scaling_context::create(ws.grid.total_length_m,
-                                      stack.temperature_k, max_n0, max_mu);
-  ws.v_bi_v = stack.cathode_work_func_ev - stack.anode_work_func_ev;
+  ws.scale            = scaling_context::create(ws.grid.total_length_m,
+                                                stack.temperature_k, max_n0, max_mu);
+  ws.v_bi_v           = stack.cathode_work_func_ev - stack.anode_work_func_ev;
 
   const std::size_t n = ws.grid.num_cells();
   ws.cells.resize(n);
   for (std::size_t i = 0; i < n; ++i) {
-    const int l_idx = ws.grid.layer_of_cell[i];
-    const auto &lay = stack.layers[static_cast<std::size_t>(l_idx)];
-    const auto &mat = lay.material;
+    const int l_idx         = ws.grid.layer_of_cell[i];
+    const auto &lay         = stack.layers[static_cast<std::size_t>(l_idx)];
+    const auto &mat         = lay.material;
     ws.cells[i].eps_r       = std::max(mat.relative_permittivity, 1.0);
     ws.cells[i].homo_ev     = mat.homo_ev;
     ws.cells[i].lumo_ev     = mat.lumo_ev;
@@ -147,10 +147,10 @@ void dd_assembler::record_equilibrium_contact_fields(
   if (n == 0U) {
     return;
   }
-  const double vt     = ws.scale.voltage_scale_v;
-  const double psi_a  = -ws.v_bi_v / vt;
-  const double psi_c  = 0.0;
-  ws.e_anode_eq_v_m   = (psi_a - ws.state[0](0)) * vt / (0.5 * ws.grid.dz_m[0]);
+  const double vt    = ws.scale.voltage_scale_v;
+  const double psi_a = -ws.v_bi_v / vt;
+  const double psi_c = 0.0;
+  ws.e_anode_eq_v_m  = (psi_a - ws.state[0](0)) * vt / (0.5 * ws.grid.dz_m[0]);
   ws.e_cathode_eq_v_m =
       (ws.state[n - 1U](0) - psi_c) * vt / (0.5 * ws.grid.dz_m[n - 1U]);
 }
@@ -182,14 +182,13 @@ dd_assembler::assemble_equilibrium_poisson(dd_system_workspace &ws,
     const double n_hat   = cfg.enable_bipolar ? (ci.n0_hat * theta_n) : 0.0;
     const double p_hat   = ci.n0_hat * theta_p;
 
-    const double f_i = -g_r * (psi_r - ws.state[i](0)) +
+    const double f_i     = -g_r * (psi_r - ws.state[i](0)) +
                        g_l * (ws.state[i](0) - psi_l) -
                        (p_hat - n_hat + ci.dop_hat) * dz_hat;
     norm_sq += f_i * f_i;
 
-    const double gp =
-        1.0 + excess_chem_potential_deriv(ws.state[i](2), ci.sigma_hat,
-                                          cfg.stats_mode);
+    const double gp = 1.0 + excess_chem_potential_deriv(
+                                ws.state[i](2), ci.sigma_hat, cfg.stats_mode);
     const double gn =
         cfg.enable_bipolar
             ? (1.0 + excess_chem_potential_deriv(ws.state[i](1), ci.sigma_hat,
@@ -214,8 +213,8 @@ void dd_assembler::evaluate_residuals(const dd_system_workspace &ws,
                                       std::vector<double> *jn_faces_out,
                                       std::vector<double> *jp_faces_out,
                                       std::vector<double> *recomb_out) {
-  const std::size_t n = ws.grid.num_cells();
-  const double l0     = ws.scale.length_scale_m;
+  const std::size_t n            = ws.grid.num_cells();
+  const double l0                = ws.scale.length_scale_m;
 
   const fem::contact_boundary bc = fem::compute_contact_boundary(
       ws.grid, ws.scale, ws.cells, stack, cfg, ws.v_bi_v, voltage_v, state,
@@ -239,11 +238,11 @@ void dd_assembler::evaluate_residuals(const dd_system_workspace &ws,
 
   // Internal faces i + 1/2
   for (std::size_t i = 0; i + 1U < n; ++i) {
-    fem::compute_gsg_face_flux(
-        state[i](0), state[i](1), state[i](2), ws.cells[i], ws.grid.dz_m[i],
-        state[i + 1U](0), state[i + 1U](1), state[i + 1U](2),
-        ws.cells[i + 1U], ws.grid.dz_m[i + 1U], stack, cfg, ws.scale,
-        jn_face[i + 1U], jp_face[i + 1U]);
+    fem::compute_gsg_face_flux(state[i](0), state[i](1), state[i](2),
+                               ws.cells[i], ws.grid.dz_m[i], state[i + 1U](0),
+                               state[i + 1U](1), state[i + 1U](2),
+                               ws.cells[i + 1U], ws.grid.dz_m[i + 1U], stack,
+                               cfg, ws.scale, jn_face[i + 1U], jp_face[i + 1U]);
   }
 
   // Cathode face (z = L)
@@ -264,13 +263,12 @@ void dd_assembler::evaluate_residuals(const dd_system_workspace &ws,
   for (std::size_t i = 0; i < n; ++i) {
     const auto &ci      = ws.cells[i];
     const double dz_hat = ws.grid.dz_m[i] / l0;
-    const double n_hat  = cfg.enable_bipolar
-                              ? (ci.n0_hat * std::exp(state[i](1)))
-                              : 0.0;
-    const double p_hat  = ci.n0_hat * std::exp(state[i](2));
+    const double n_hat =
+        cfg.enable_bipolar ? (ci.n0_hat * std::exp(state[i](1))) : 0.0;
+    const double p_hat = ci.n0_hat * std::exp(state[i](2));
 
-    const double psi_l  = (i == 0U) ? bc.psi_anode_hat : state[i - 1U](0);
-    const double psi_r  = (i + 1U == n) ? bc.psi_cathode_hat : state[i + 1U](0);
+    const double psi_l = (i == 0U) ? bc.psi_anode_hat : state[i - 1U](0);
+    const double psi_r = (i + 1U == n) ? bc.psi_cathode_hat : state[i + 1U](0);
     const double g_l =
         (i == 0U) ? ws.anode_eps_cond_hat : ws.face_eps_cond_hat[i - 1U];
     const double g_r =
@@ -426,12 +424,11 @@ void dd_assembler::assemble_jacobian_analytic(dd_system_workspace &ws,
     const double g_r =
         (i + 1U == n) ? ws.cathode_eps_cond_hat : ws.face_eps_cond_hat[i];
 
-    const double n_hat = cfg.enable_bipolar
-                             ? (ci.n0_hat * std::exp(ws.state[i](1)))
-                             : 0.0;
+    const double n_hat =
+        cfg.enable_bipolar ? (ci.n0_hat * std::exp(ws.state[i](1))) : 0.0;
     const double p_hat = ci.n0_hat * std::exp(ws.state[i](2));
 
-    auto &di = ws.coupled_linear_solver.diag(i);
+    auto &di           = ws.coupled_linear_solver.diag(i);
     di(0, 0) += g_l + g_r;
     if (cfg.enable_bipolar) {
       di(0, 1) += n_hat * dz_hat;
@@ -484,17 +481,17 @@ void dd_assembler::assemble_jacobian_analytic(dd_system_workspace &ws,
       //   d(n*p - ni_eff^2)/ds_n = n*p + dgam_n * ni_eff^2
       //   d(n*p - ni_eff^2)/ds_p = n*p + dgam_p * ni_eff^2
       const double inv_rs = 1.0 / ws.scale.recomb_scale_m3_s;
-      double dr_dsn = gamma_l * (n_m3 * p_m3 + dgam_n * ni_sq) * inv_rs;
-      double dr_dsp = gamma_l * (n_m3 * p_m3 + dgam_p * ni_sq) * inv_rs;
+      double dr_dsn       = gamma_l * (n_m3 * p_m3 + dgam_n * ni_sq) * inv_rs;
+      double dr_dsp       = gamma_l * (n_m3 * p_m3 + dgam_p * ni_sq) * inv_rs;
 
       if (cfg.mobility_mode == mobility_model::pasveer_egdm) {
         constexpr double h_s = 1.0e-5;
-        const double mu_n_s  = compute_mobility(
-            mat, true, e_cell, n_m3 * std::exp(h_s), stack.temperature_k,
-            cfg.mobility_mode);
-        const double mu_p_s = compute_mobility(
-            mat, false, e_cell, p_m3 * std::exp(h_s), stack.temperature_k,
-            cfg.mobility_mode);
+        const double mu_n_s =
+            compute_mobility(mat, true, e_cell, n_m3 * std::exp(h_s),
+                             stack.temperature_k, cfg.mobility_mode);
+        const double mu_p_s =
+            compute_mobility(mat, false, e_cell, p_m3 * std::exp(h_s),
+                             stack.temperature_k, cfg.mobility_mode);
         const double pref = eta_pre * (constants::elementary_charge / eps) *
                             (n_m3 * p_m3 - ni_sq) * inv_rs;
         dr_dsn += pref * ((mu_n_s - mu_n) / h_s);
@@ -510,16 +507,15 @@ void dd_assembler::assemble_jacobian_analytic(dd_system_workspace &ws,
       if (cfg.mobility_mode != mobility_model::constant &&
           std::abs(n_m3 * p_m3 - ni_sq) > 0.0) {
         const double de_step = std::max(1.0e3, 1.0e-5 * std::abs(e_cell));
-        const double mu_n_e  = compute_mobility(
-            mat, true, e_cell + de_step, n_m3, stack.temperature_k,
-            cfg.mobility_mode);
-        const double mu_p_e = compute_mobility(
-            mat, false, e_cell + de_step, p_m3, stack.temperature_k,
-            cfg.mobility_mode);
-        const double dr_de =
-            eta_pre * (constants::elementary_charge / eps) *
-            (((mu_n_e - mu_n) + (mu_p_e - mu_p)) / de_step) *
-            (n_m3 * p_m3 - ni_sq) * inv_rs * dz_hat;
+        const double mu_n_e =
+            compute_mobility(mat, true, e_cell + de_step, n_m3,
+                             stack.temperature_k, cfg.mobility_mode);
+        const double mu_p_e =
+            compute_mobility(mat, false, e_cell + de_step, p_m3,
+                             stack.temperature_k, cfg.mobility_mode);
+        const double dr_de = eta_pre * (constants::elementary_charge / eps) *
+                             (((mu_n_e - mu_n) + (mu_p_e - mu_p)) / de_step) *
+                             (n_m3 * p_m3 - ni_sq) * inv_rs * dz_hat;
 
         const double inv_ei = 1.0 / std::max(ci.eps_r, 1.0);
         double de_dpsi_l    = 0.0;
@@ -624,29 +620,39 @@ double dd_assembler::compute_weighted_residual_norm(
   if (n == 0U || res.size() != n) {
     return 0.0;
   }
-  // Normalize each continuity equation by max local flux magnitude (with a
-  // small absolute floor) so low-bias O(1e-12) fluxes cannot falsely satisfy
-  // an unscaled residual threshold.
+  // Use characteristic carrier density/flux scale including one-way thermal
+  // exchange flux scale so IEEE-754 cancellation floor at equilibrium (where
+  // net J_f == 0 but one-way drift/diffusion fluxes are O(1)) does not produce
+  // spurious O(1) weighted residuals while still catching real low-bias error.
+  double j_device_max = 0.0;
+  for (std::size_t f = 0; f <= n; ++f) {
+    j_device_max =
+        std::max(j_device_max,
+                 std::abs(ws.jn_face_buf[f]) + std::abs(ws.jp_face_buf[f]));
+  }
+  const double j_floor = std::max(1.0e-4 * j_device_max, 1.0e-9);
+
   double max_scaled = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    const double s0 = std::max(
-        1.0, std::abs(ws.face_eps_cond_hat.empty() ? ws.anode_eps_cond_hat
-                                                   : ws.anode_eps_cond_hat));
-    const double r0 = std::abs(res[i](0)) / s0;
-    max_scaled      = std::max(max_scaled, r0);
+    const double s0 =
+        std::max({1.0, ws.anode_eps_cond_hat, ws.cathode_eps_cond_hat});
+    max_scaled = std::max(max_scaled, std::abs(res[i](0)) / s0);
+
+    const double theta_n = std::exp(ws.state[i](1));
+    const double theta_p = std::exp(ws.state[i](2));
+    const double exch_n  = ws.cells[i].n0_hat * theta_n * 1.0e-2;
+    const double exch_p  = ws.cells[i].n0_hat * theta_p * 1.0e-2;
 
     if (cfg.enable_bipolar) {
       const double jn_scale =
           std::max({std::abs(ws.jn_face_buf[i]),
-                    std::abs(ws.jn_face_buf[i + 1U]), 1.0e-18});
-      const double r1 = std::abs(res[i](1)) / std::max(jn_scale, 1.0e-14);
-      max_scaled      = std::max(max_scaled, r1);
+                    std::abs(ws.jn_face_buf[i + 1U]), exch_n, j_floor});
+      max_scaled = std::max(max_scaled, std::abs(res[i](1)) / jn_scale);
     }
     const double jp_scale =
-        std::max({std::abs(ws.jp_face_buf[i]),
-                  std::abs(ws.jp_face_buf[i + 1U]), 1.0e-18});
-    const double r2 = std::abs(res[i](2)) / std::max(jp_scale, 1.0e-14);
-    max_scaled      = std::max(max_scaled, r2);
+        std::max({std::abs(ws.jp_face_buf[i]), std::abs(ws.jp_face_buf[i + 1U]),
+                  exch_p, j_floor});
+    max_scaled = std::max(max_scaled, std::abs(res[i](2)) / jp_scale);
   }
   return max_scaled;
 }

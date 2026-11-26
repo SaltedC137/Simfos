@@ -139,7 +139,7 @@ public:
 
 private:
   task_scheduler();
-  ~task_scheduler() = default;
+  ~task_scheduler()                                 = default;
 
   task_scheduler(const task_scheduler &)            = delete;
   task_scheduler &operator=(const task_scheduler &) = delete;

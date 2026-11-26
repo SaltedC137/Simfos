@@ -1,0 +1,13 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Eigen3 CONFIG REQUIRED)
+if(@OLED_SIM_WITH_TBB@)
+    find_dependency(TBB CONFIG REQUIRED)
+endif()
+if(@OLED_SIM_WITH_OPENMP@)
+    find_dependency(OpenMP REQUIRED)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/oled_simulatorTargets.cmake")
+check_required_components(oled_simulator)

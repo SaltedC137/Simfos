@@ -40,10 +40,7 @@ enum class memory_type : std::uint8_t {
   managed     = 3
 };
 
-enum class memory_class : std::uint8_t {
-  host   = 0,
-  device = 1
-};
+enum class memory_class : std::uint8_t { host = 0, device = 1 };
 
 struct memory_stats {
   std::size_t active_host_bytes   = 0;
@@ -67,8 +64,7 @@ public:
 
   [[nodiscard]] bool has_device_backend() const noexcept;
 
-  [[nodiscard]] void *allocate_host(std::size_t bytes,
-                                    bool pinned = false);
+  [[nodiscard]] void *allocate_host(std::size_t bytes, bool pinned = false);
   void deallocate_host(void *ptr, std::size_t bytes,
                        bool pinned = false) noexcept;
 
@@ -109,8 +105,7 @@ private:
 // MFEM-style dual host/device memory state machine for trivially copyable T.
 // Tracks host/device validity bitflags and performs lazy, minimal H2D/D2H
 // synchronization strictly on state transitions.
-template <typename t>
-class memory {
+template <typename t> class memory {
   static_assert(std::is_trivially_copyable_v<t>,
                 "sim::base::memory<T> requires trivially copyable T");
 
@@ -122,10 +117,9 @@ public:
   static constexpr std::uint32_t k_flag_pinned      = 1U << 4U;
   static constexpr std::uint32_t k_flag_alias       = 1U << 5U;
 
-  memory() noexcept = default;
+  memory() noexcept                                 = default;
 
-  explicit memory(std::size_t count,
-                  memory_type mt = memory_type::host) {
+  explicit memory(std::size_t count, memory_type mt = memory_type::host) {
     allocate(count, mt);
   }
 
@@ -173,8 +167,8 @@ public:
     } else {
       const bool pinned = (mt == memory_type::host_pinned);
       h_ptr_            = static_cast<t *>(mm.allocate_host(nbyt, pinned));
-      flags_            = k_flag_owns_host | k_flag_h_valid |
-               (pinned ? k_flag_pinned : 0U);
+      flags_ =
+          k_flag_owns_host | k_flag_h_valid | (pinned ? k_flag_pinned : 0U);
     }
   }
 
@@ -292,11 +286,11 @@ public:
       return;
     }
     if (count > capacity_ || count > src.capacity_) {
-      throw std::out_of_range("sim::base::memory::copy_from count exceeds size");
+      throw std::out_of_range(
+          "sim::base::memory::copy_from count exceeds size");
     }
     auto &mm = memory_manager::instance();
-    if (mm.has_device_backend() && src.is_device_valid() &&
-        d_ptr_ != nullptr) {
+    if (mm.has_device_backend() && src.is_device_valid() && d_ptr_ != nullptr) {
       mm.copy_d2d(device_write(), src.device_read(stream), count * sizeof(t),
                   stream);
     } else {
@@ -307,8 +301,8 @@ public:
 private:
   void ensure_host_allocated() const {
     if (h_ptr_ == nullptr && capacity_ > 0) {
-      h_ptr_ = static_cast<t *>(
-          memory_manager::instance().allocate_host(capacity_ * sizeof(t), false));
+      h_ptr_ = static_cast<t *>(memory_manager::instance().allocate_host(
+          capacity_ * sizeof(t), false));
       flags_ |= k_flag_owns_host;
     }
   }

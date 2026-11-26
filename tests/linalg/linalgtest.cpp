@@ -8,11 +8,16 @@ using Catch::Approx;
 using Catch::Detail::Approx;
 #endif
 
+#include <cmath>
 #include <vector>
 
 #include "linalg/blocktridiagonal.hpp"
+#include "linalg/operator.hpp"
+#include "linalg/solvers.hpp"
+#include "linalg/vector.hpp"
 
-TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
+TEST_CASE("Block-Thomas 3x3 solver matches dense LU, is non-destructive, and "
+          "falls back to band-5 LU on singular diagonal block",
           "[linalg]") {
   const std::size_t n = 25;
   sim::linalg::block_tridiagonal_solver bts;
@@ -25,8 +30,6 @@ TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
       Eigen::VectorXd::Zero(static_cast<Eigen::Index>(3 * n));
 
   for (std::size_t i = 0; i < n; ++i) {
-    // Mix O(1) Poisson rows with O(1e-40) minority carrier rows to verify
-    // row equilibration stability.
     const double scale_row1 = 1.0e-40;
     sim::linalg::mat3 d;
     d << 4.0 + 0.1 * static_cast<double>(i), -0.3, 0.2, -0.2 * scale_row1,
@@ -58,10 +61,17 @@ TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
     }
   }
 
+  const sim::linalg::mat3 saved_d0 = bts.diag(0);
+  const sim::linalg::vec3 saved_r0 = bts.rhs(0);
+
   std::vector<sim::linalg::vec3> sol;
   REQUIRE(bts.solve(sol));
+  REQUIRE(!bts.last_used_banded_fallback());
 
-  // Verify A * sol == rhs residual to machine precision.
+  // Verify non-destructive equilibration (original blocks unchanged, P1-3).
+  REQUIRE((bts.diag(0) - saved_d0).norm() == Approx(0.0).margin(1e-15));
+  REQUIRE((bts.rhs(0) - saved_r0).norm() == Approx(0.0).margin(1e-15));
+
   for (std::size_t i = 0; i < n; ++i) {
     Eigen::Vector3d ax = dense.block<3, 3>(static_cast<Eigen::Index>(3 * i),
                                            static_cast<Eigen::Index>(3 * i)) *
@@ -82,4 +92,95 @@ TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
     REQUIRE(ax(1) == Approx(ri(1)).margin(1e-50));
     REQUIRE(ax(2) == Approx(ri(2)).margin(1e-11));
   }
+
+  // Now construct a globally non-singular 2-block system whose first 3x3
+  // diagonal block is ZERO (singular -> Block-Thomas MUST trigger band-5 LU
+  // fallback and recover exact solution!).
+  sim::linalg::block_tridiagonal_solver fb;
+  fb.resize(2U);
+  fb.clear_matrices();
+  fb.diag(0)  = sim::linalg::mat3::Zero();
+  fb.upper(0) = sim::linalg::mat3::Identity();
+  fb.lower(1) = sim::linalg::mat3::Identity();
+  fb.diag(1)  = 2.0 * sim::linalg::mat3::Identity();
+  fb.rhs(0)   = sim::linalg::vec3(1.0, 2.0, 3.0); // => x1 = (1, 2, 3)
+  fb.rhs(1)   = sim::linalg::vec3(5.0, 7.0, 9.0); // => x0 = (3, 3, 3)
+
+  std::vector<sim::linalg::vec3> sol_fb;
+  REQUIRE(fb.solve(sol_fb));
+  REQUIRE(fb.last_used_banded_fallback());
+  REQUIRE((sol_fb[0] - sim::linalg::vec3(3.0, 3.0, 3.0)).norm() < 1e-12);
+  REQUIRE((sol_fb[1] - sim::linalg::vec3(1.0, 2.0, 3.0)).norm() < 1e-12);
+}
+
+TEST_CASE("MFEM/libCEED vector, qfunction_operator, CG, and GMRES solvers",
+          "[linalg][krylov]") {
+  // 1. Vector BLAS-1 operations.
+  sim::linalg::vector a(5U, 2.0);
+  sim::linalg::vector b(5U, 3.0);
+  REQUIRE(a.dot(b) == Approx(30.0));
+  a.axpy(0.5, b); // a = 3.5
+  REQUIRE(a.norm_linf() == Approx(3.5));
+
+  // 2. libCEED-style qfunction_operator scaling every quadrature point by
+  // qdata.
+  const std::size_t nq = 16U;
+  sim::linalg::vector qdata(nq);
+  for (std::size_t q = 0; q < nq; ++q) {
+    qdata[q] = 2.0 + 0.1 * static_cast<double>(q);
+  }
+  sim::linalg::qfunction_operator qop(nq, 1U, 1U, 1U, qdata,
+                                      [](std::size_t /*q*/, const double *u,
+                                         const double *d,
+                                         double *v) { v[0] = d[0] * u[0]; });
+  sim::linalg::vector rhs_q(nq, 1.0);
+  sim::linalg::vector x_q(nq, 0.0);
+  sim::linalg::cg_solver cg;
+  const auto cg_res = cg.solve(qop, rhs_q, x_q);
+  REQUIRE(cg_res.converged);
+  for (std::size_t q = 0; q < nq; ++q) {
+    REQUIRE(x_q[q] ==
+            Approx(1.0 / (2.0 + 0.1 * static_cast<double>(q))).margin(1e-10));
+  }
+
+  // 3. Restarted GMRES on a non-symmetric 1D advection-diffusion operator.
+  class adv_diff_op final : public sim::linalg::linear_operator {
+  public:
+    explicit adv_diff_op(std::size_t n) : linear_operator(n) {}
+    void mult(const sim::linalg::vector &x,
+              sim::linalg::vector &y) const override {
+      y.resize(height_);
+      const double *px = x.host_read();
+      double *py       = y.host_write();
+      for (std::size_t i = 0; i < height_; ++i) {
+        double v = 3.2 * px[i];
+        if (i > 0U) {
+          v -= 1.4 * px[i - 1U];
+        }
+        if (i + 1U < height_) {
+          v -= 0.8 * px[i + 1U];
+        }
+        py[i] = v;
+      }
+    }
+  };
+
+  const std::size_t m = 32U;
+  adv_diff_op op(m);
+  sim::linalg::vector x_true(m);
+  for (std::size_t i = 0; i < m; ++i) {
+    x_true[i] = std::sin(0.2 * static_cast<double>(i + 1U));
+  }
+  sim::linalg::vector rhs(m);
+  op.mult(x_true, rhs);
+
+  sim::linalg::vector x_gmres(m, 0.0);
+  sim::linalg::gmres_solver gmres;
+  gmres.restart    = 16;
+  const auto g_res = gmres.solve(op, rhs, x_gmres);
+  REQUIRE(g_res.converged);
+
+  sim::linalg::vector err(m);
+  err.assign_axpby(1.0, x_gmres, -1.0, x_true);
+  REQUIRE(err.norm_l2() < 1e-9);
 }

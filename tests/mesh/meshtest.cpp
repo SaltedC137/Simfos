@@ -62,21 +62,53 @@ TEST_CASE(
   }
 }
 
-TEST_CASE(
-    "Adaptive recombination-zone refinement preserves length and interfaces",
-    "[mesh]") {
+TEST_CASE("Thick layer has no 100-cell cap jump and optical_only layers are "
+          "skipped electrically",
+          "[mesh]") {
+  sim::device_stack st{};
+  st.temperature_k = 300.0;
+  sim::layer_spec hil_opt{};
+  hil_opt.label        = "HAT-CN";
+  hil_opt.thickness_nm = 10.0;
+  hil_opt.optical_only = true;
+  sim::layer_spec thick{};
+  thick.label        = "ThickBulk";
+  thick.thickness_nm = 600.0;
+  thick.is_emitting  = true;
+  st.layers          = {hil_opt, thick};
+
+  sim::dd_config cfg{};
+  cfg.mesh_mode         = sim::mesh_grading_mode::geometric_interface;
+  cfg.min_mesh_step_nm  = 0.5;
+  cfg.max_mesh_step_nm  = 2.0;
+  cfg.max_grading_ratio = 1.35;
+
+  const auto m          = sim::mesh::build_heterojunction_mesh(st, cfg);
+  const auto rep        = m.inspect_quality();
+  REQUIRE(rep.total_length_nm == Approx(600.0).margin(1e-6));
+  REQUIRE(rep.num_cells > 250);
+  REQUIRE(rep.max_grading_ratio <= 1.40);
+}
+
+TEST_CASE("Adaptive recombination-zone refinement preserves length, zone "
+          "center, and interfaces",
+          "[mesh]") {
   const auto st = make_multilayer_stack();
   sim::dd_config cfg{};
-  cfg.mesh_mode        = sim::mesh_grading_mode::uniform;
-  cfg.max_mesh_step_nm = 2.0;
+  cfg.mesh_mode         = sim::mesh_grading_mode::uniform;
+  cfg.max_mesh_step_nm  = 2.0;
 
-  const auto coarse    = sim::mesh::build_heterojunction_mesh(st, cfg);
-  const auto refined   = sim::mesh::refine_mesh_around_zone(
-      coarse, 47.5 * sim::constants::nm_to_m, 7.5 * sim::constants::nm_to_m,
+  const double z_center = 47.5 * sim::constants::nm_to_m;
+  const auto coarse     = sim::mesh::build_heterojunction_mesh(st, cfg);
+  const auto refined    = sim::mesh::refine_mesh_around_zone(
+      coarse, z_center, 7.5 * sim::constants::nm_to_m,
       0.4 * sim::constants::nm_to_m, 1.35);
 
   REQUIRE(refined.num_cells() > coarse.num_cells());
   REQUIRE(refined.total_length_m ==
           Approx(coarse.total_length_m).margin(1e-12));
   REQUIRE(refined.inspect_quality().num_interfaces == 2);
+  // Cell at z_center must actually be refined below 0.5 nm (not shifted away!).
+  const auto c_idx = refined.locate_cell(z_center);
+  REQUIRE(refined.dz_m[c_idx] <= 0.55 * sim::constants::nm_to_m);
 }

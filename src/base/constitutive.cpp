@@ -3,218 +3,117 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numbers>
 
 #include "base/constants.hpp"
 
 namespace sim {
 namespace {
 
-// 16-point Gauss-Legendre positive 8 nodes and weights on [-1, 1] (symmetric).
-constexpr std::array<double, 8> k_gl16_x = {
-    9.50125098376374405e-02, 2.81603550779258915e-01, 4.58016777657227370e-01,
-    6.17876244402643771e-01, 7.55404408355002999e-01, 8.65631202387831755e-01,
-    9.44575023073232600e-01, 9.89400934991649939e-01};
-
-constexpr std::array<double, 8> k_gl16_w = {
-    1.89450610455068641e-01, 1.82603415044923639e-01, 1.69156519395002647e-01,
-    1.49595988816576708e-01, 1.24628971255534071e-01, 9.51585116824926053e-02,
-    6.22535239386474565e-02, 2.71524594117541762e-02};
-
-inline double log1p_exp_safe(double x) noexcept {
-  if (x > 40.0) {
-    return x;
-  }
-  if (x < -40.0) {
-    return std::exp(x);
-  }
-  return (x >= 0.0) ? (x + std::log1p(std::exp(-x))) : std::log1p(std::exp(x));
-}
-
-inline double sigmoid_safe(double x) noexcept {
-  if (x >= 0.0) {
-    const double emx = (x > 500.0) ? 0.0 : std::exp(-x);
-    return 1.0 / (1.0 + emx);
-  }
-  const double ex = (x < -500.0) ? 0.0 : std::exp(x);
-  return ex / (1.0 + ex);
-}
+// 6x6 C^inf odd-symmetric analytical Gauss-Fermi coefficients fitted against
+// 5001-point reference quadrature over sigma_hat in [0, 6], u in [-60, 60]:
+//   u = ln(theta / (1 - theta))
+//   L(sigma) = 2.0 + 0.35 * sigma + 0.15 * sigma^2
+//   xi = tanh(u / L(sigma))
+//   S(u, sigma) = xi * (1 + (1 - xi^2) * Q(xi^2, sigma / 6))
+//   eta(u, sigma) = u + 0.5 * sigma^2 * S(u, sigma)
+// Exact by construction:
+//   - eta(0.5, sigma) == 0 and eta(1 - theta, sigma) == -eta(theta, sigma)
+//   - low-density Boltzmann limit: eta - ln(theta) -> -0.5 * sigma^2
+//   - strict monotonicity d(eta)/du >= 1.0 everywhere
+//   - exact linear high-filling asymptotic g(0.5, sigma) ~ sqrt(pi/2)*sigma
+constexpr std::array<std::array<double, 6>, 6> k_gf_coef = {{
+    {+9.69106363969544e-02, -5.47260356484990e-01, +1.66569937113908e+00,
+     -7.43855336043436e-01, -3.45913924358121e-03, +6.83822269641316e-02},
+    {+6.28016473928156e-03, +6.82726989350293e-01, -2.06241057733456e+00,
+     +3.45570114544588e+00, -6.49600200405402e+00, +2.55629747463404e+00},
+    {+7.17705508844066e-01, -9.73808963793718e+00, +2.72358977462423e+01,
+     -4.99213423497627e+01, +5.16217051033224e+01, -1.55576338874127e+01},
+    {-2.64142944552995e+00, +3.66295148636896e+01, -9.53395243006711e+01,
+     +1.43947518599398e+02, -1.18510320536869e+02, +2.97447175125495e+01},
+    {+3.71820410986155e+00, -5.07661652618021e+01, +1.16694391929495e+02,
+     -1.46091788384685e+02, +9.95799490971190e+01, -1.92070145385174e+01},
+    {-1.99048983372987e+00, +2.76509482443462e+01, -6.10833102581580e+01,
+     +6.69447186247712e+01, -3.75345147593445e+01, +5.22847866041728e+00},
+}};
 
 // Smooth C^inf regularization of sqrt(|E|) -> (E^2 + E0^2)^(1/4) eliminating
 // derivative singularity at flat-band E = 0.
 inline double smooth_sqrt_field(double electric_field_v_m) noexcept {
-  constexpr double k_e0 = 1.0e4; // 100 V/cm smoothing floor
+  constexpr double k_e0  = 1.0e4; // 100 V/cm smoothing floor
   const double e_clamped = std::min(std::abs(electric_field_v_m), 5.0e8);
   return std::sqrt(std::hypot(e_clamped, k_e0));
 }
 
-// Core panel-split Gauss-Legendre evaluation for eta <= 0.
-void gf_log_theta_nonpos_eta(double eta, double sigma_hat,
-                             double &log_theta_out,
-                             double &dlog_theta_deta_out) noexcept {
-  // Deep Boltzmann tail: second-order cumulant correction < 1e-13.
-  if (eta + 1.5 * sigma_hat * sigma_hat < -32.0) {
-    log_theta_out        = eta + 0.5 * sigma_hat * sigma_hat;
-    dlog_theta_deta_out  = 1.0;
-    return;
-  }
+// Direct O(1) C^inf evaluation of eta(s, sigma_hat) and exact analytical
+// g(s, sigma_hat) = d(eta)/ds from s = ln(theta).
+void gf_eta_and_g_direct(double log_theta, double sigma_hat, double &eta_out,
+                         double &g_out) noexcept {
+  const double sh = std::max(sigma_hat, 0.0);
+  const double s  = std::clamp(log_theta, constants::log_theta_min, -1.0e-12);
 
-  const double s2  = std::numbers::sqrt2 * sigma_hat;
-  const double t_f = eta / s2;
-
-  // Locate saddle point t* of g(t) = -t^2 - ln(1 + exp(s2*t - eta)) in [-s2/2, 0].
-  double t_star = std::clamp(t_f, -0.5 * s2, 0.0);
-  for (int iter = 0; iter < 6; ++iter) {
-    const double x   = s2 * t_star - eta;
-    const double p   = sigmoid_safe(x);
-    const double gp  = -2.0 * t_star - s2 * p;
-    const double gpp = -2.0 - s2 * s2 * p * (1.0 - p);
-    const double dt  = -gp / gpp;
-    t_star           = std::clamp(t_star + dt, -0.5 * s2, 0.0);
-    if (std::abs(dt) < 1.0e-12) {
-      break;
-    }
-  }
-
-  const double a   = t_star - 7.0;
-  const double b   = t_star + 7.0;
-  const double w_f = 2.5 / s2;
-
-  std::array<double, 6> pts{};
-  int n_pts       = 0;
-  pts[n_pts++]    = a;
-  pts[n_pts++]    = t_star;
-  const double cands[3] = {t_f - w_f, t_f, t_f + w_f};
-  for (double c : cands) {
-    if (c > a + 1.0e-9 && c < b - 1.0e-9) {
-      pts[n_pts++] = c;
-    }
-  }
-  pts[n_pts++] = b;
-  std::sort(pts.begin(), pts.begin() + n_pts);
-
-  // Deduplicate nearly coincident panel knots.
-  int m_pts = 1;
-  for (int i = 1; i < n_pts; ++i) {
-    if (pts[static_cast<std::size_t>(i)] -
-            pts[static_cast<std::size_t>(m_pts - 1)] >
-        1.0e-9) {
-      pts[static_cast<std::size_t>(m_pts++)] =
-          pts[static_cast<std::size_t>(i)];
-    }
-  }
-
-  // Two-pass log-sum-exp over at most 5 panels x 16 GL points = 80 nodes max.
-  std::array<double, 80> g_vals{};
-  std::array<double, 80> w_vals{};
-  std::array<double, 80> sig_vals{};
-  int count   = 0;
-  double gmax = -1.0e300;
-
-  for (int p = 0; p + 1 < m_pts; ++p) {
-    const double p0  = pts[static_cast<std::size_t>(p)];
-    const double p1  = pts[static_cast<std::size_t>(p + 1)];
-    const double mid = 0.5 * (p0 + p1);
-    const double hlf = 0.5 * (p1 - p0);
-    for (int k = 0; k < 8; ++k) {
-      const double dx = hlf * k_gl16_x[static_cast<std::size_t>(k)];
-      const double wk = hlf * k_gl16_w[static_cast<std::size_t>(k)];
-      const double t_pair[2] = {mid - dx, mid + dx};
-      for (double t : t_pair) {
-        const double x    = s2 * t - eta;
-        const double g    = -(t * t) - log1p_exp_safe(x);
-        const double sig  = sigmoid_safe(x);
-        g_vals[static_cast<std::size_t>(count)]   = g;
-        w_vals[static_cast<std::size_t>(count)]   = wk;
-        sig_vals[static_cast<std::size_t>(count)] = sig;
-        if (g > gmax) {
-          gmax = g;
-        }
-        ++count;
-      }
-    }
-  }
-
-  double s0 = 0.0;
-  double s1 = 0.0;
-  for (int i = 0; i < count; ++i) {
-    const double ew = w_vals[static_cast<std::size_t>(i)] *
-                      std::exp(g_vals[static_cast<std::size_t>(i)] - gmax);
-    s0 += ew;
-    s1 += ew * sig_vals[static_cast<std::size_t>(i)];
-  }
-  constexpr double k_inv_sqrt_pi = 1.0 / 1.7724538509055160272981674833411;
-  log_theta_out        = gmax + std::log(std::max(s0 * k_inv_sqrt_pi, 1.0e-300));
-  dlog_theta_deta_out  = (s0 > 0.0) ? std::clamp(s1 / s0, 1.0e-12, 1.0) : 1.0;
-}
-
-// Compute eta and exact g(theta, sigma_hat) = d(eta)/d(log_theta) from log_theta.
-void gf_eta_and_g_from_log_theta(double log_theta, double sigma_hat,
-                                 double &eta_out, double &g_out) noexcept {
-  if (sigma_hat <= 1.0e-9) {
-    // Exact Fermi-Dirac: eta = log(theta / (1 - theta)) = s - log(-expm1(s))
-    const double s = std::clamp(log_theta, constants::log_theta_min, -1.0e-12);
-    if (s < -35.0) {
-      eta_out = s;
-      g_out   = 1.0;
-      return;
-    }
+  // Compute u = ln(theta / (1 - theta)) = s - ln(-expm1(s)) and
+  // du/ds = 1 / (1 - theta) = -1 / expm1(s) cleanly without cancellation.
+  double u     = s;
+  double du_ds = 1.0;
+  if (s > -36.0) {
     const double one_minus_t = std::max(-std::expm1(s), 1.0e-15);
-    eta_out                  = s - std::log(one_minus_t);
-    g_out                    = 1.0 / one_minus_t;
+    u                        = s - std::log(one_minus_t);
+    du_ds                    = 1.0 / one_minus_t;
+  }
+
+  if (sh <= 1.0e-9) {
+    eta_out = u;
+    g_out   = du_ds;
     return;
   }
 
-  const double s = std::clamp(log_theta, constants::log_theta_min, -1.0e-10);
-  // Deep low-density asymptotic regime: exact to < 1e-12.
-  if (s + sigma_hat * sigma_hat < -32.0) {
-    eta_out = s - 0.5 * sigma_hat * sigma_hat;
-    g_out   = 1.0;
+  const double sh_c = std::min(sh, 6.0);
+  const double l_sc = 2.0 + 0.35 * sh_c + 0.15 * sh_c * sh_c;
+  const double w    = u / l_sc;
+  const double xi   = std::tanh(w);
+  const double x2   = xi * xi;
+  const double omx2 = 1.0 - x2; // sech^2(w), exact to machine precision
+
+  // Deep tail shortcut where sech^2(w) underflows to 0:
+  if (omx2 < 1.0e-30) {
+    const double sgn = (u < 0.0) ? -1.0 : 1.0;
+    eta_out          = u + 0.5 * sh * sh * sgn;
+    g_out            = du_ds;
     return;
   }
 
-  // Exact symmetry at theta = 0.5 -> s = -ln(2): eta == 0.
-  constexpr double k_neg_ln2 = -0.693147180559945309417232121458;
-  if (std::abs(s - k_neg_ln2) < 1.0e-14) {
-    double lt = 0.0;
-    double dl = 1.0;
-    gauss_fermi_log_theta_and_deriv(0.0, sigma_hat, lt, dl);
-    eta_out = 0.0;
-    g_out   = 1.0 / std::max(dl, 1.0e-12);
-    return;
+  const double z = sh_c / 6.0;
+  std::array<double, 6> r_poly{};
+  for (std::size_t i = 0; i < 6U; ++i) {
+    const auto &row = k_gf_coef[i];
+    double acc      = row[5];
+    acc             = acc * z + row[4];
+    acc             = acc * z + row[3];
+    acc             = acc * z + row[2];
+    acc             = acc * z + row[1];
+    acc             = acc * z + row[0];
+    r_poly[i]       = acc;
   }
 
-  // Safeguarded bracketed Newton inversion of log_theta(eta, sigma) = s.
-  // Initial guess from Paasch-like scaling.
-  double eta = (s < k_neg_ln2)
-                   ? (s - 0.5 * sigma_hat * sigma_hat)
-                   : (-std::log(std::max(-std::expm1(s), 1.0e-15)) +
-                      0.5 * sigma_hat * sigma_hat);
-  double lo = s - 0.6 * sigma_hat * sigma_hat - 20.0;
-  double hi = -std::log(std::max(-std::expm1(s), 1.0e-15)) +
-              0.6 * sigma_hat * sigma_hat + 20.0;
-  eta = std::clamp(eta, lo, hi);
-
-  double dl = 1.0;
-  for (int iter = 0; iter < 25; ++iter) {
-    double lt = 0.0;
-    gauss_fermi_log_theta_and_deriv(eta, sigma_hat, lt, dl);
-    const double f = lt - s;
-    if (f < 0.0) {
-      lo = std::max(lo, eta);
-    } else {
-      hi = std::min(hi, eta);
+  // Horner evaluation of Q(x2) and dQ/d(x2).
+  double q_val = r_poly[5];
+  double dq    = 5.0 * r_poly[5];
+  for (int i = 4; i >= 0; --i) {
+    q_val = q_val * x2 + r_poly[static_cast<std::size_t>(i)];
+    if (i > 0) {
+      dq = dq * x2 + static_cast<double>(i) * r_poly[static_cast<std::size_t>(i)];
     }
-    if (std::abs(f) < 1.0e-12) {
-      break;
-    }
-    double eta_new = eta - f / std::max(dl, 1.0e-12);
-    if (eta_new <= lo || eta_new >= hi || !std::isfinite(eta_new)) {
-      eta_new = 0.5 * (lo + hi);
-    }
-    eta = eta_new;
   }
-  eta_out = eta;
-  g_out   = 1.0 / std::max(dl, 1.0e-12);
+
+  const double s_val  = xi * (1.0 + omx2 * q_val);
+  const double ds_dxi = (1.0 + omx2 * q_val) +
+                        2.0 * x2 * (omx2 * dq - q_val);
+  const double dxi_du  = omx2 / l_sc;
+  const double deta_du = std::max(1.0, 1.0 + 0.5 * sh * sh * ds_dxi * dxi_du);
+
+  eta_out = u + 0.5 * sh * sh * s_val;
+  g_out   = deta_du * du_ds;
 }
 
 } // namespace
@@ -225,7 +124,7 @@ void gauss_fermi_log_theta_and_deriv(double eta, double sigma_hat,
   const double sh = std::max(sigma_hat, 0.0);
   if (sh <= 1.0e-9) {
     if (eta > 35.0) {
-      const double em = std::exp(-eta);
+      const double em     = std::exp(-eta);
       log_theta_out       = -em;
       dlog_theta_deta_out = em;
     } else if (eta < -35.0) {
@@ -239,19 +138,65 @@ void gauss_fermi_log_theta_and_deriv(double eta, double sigma_hat,
     return;
   }
 
-  // Exact particle-hole symmetry: theta(eta) = 1 - theta(-eta) for eta > 0.
-  if (eta > 0.0) {
-    double lt_m = 0.0;
-    double dl_m = 1.0;
-    gf_log_theta_nonpos_eta(-eta, sh, lt_m, dl_m);
-    const double tm = std::exp(lt_m);
-    const double t  = std::max(1.0 - tm, 1.0e-300);
-    log_theta_out       = std::log1p(-std::min(tm, 1.0 - 1.0e-16));
-    dlog_theta_deta_out = std::clamp((tm * dl_m) / t, 1.0e-14, 1.0);
+  // Deep Boltzmann tail exact asymptotic.
+  const double low_s = eta + 0.5 * sh * sh;
+  if (low_s < -40.0) {
+    log_theta_out       = std::max(low_s, constants::log_theta_min);
+    dlog_theta_deta_out = 1.0;
     return;
   }
 
-  gf_log_theta_nonpos_eta(eta, sh, log_theta_out, dlog_theta_deta_out);
+  // Exact symmetry at eta == 0 => s == -ln(2).
+  if (std::abs(eta) < 1.0e-15) {
+    double eta_tmp = 0.0;
+    double g_tmp   = 2.0;
+    gf_eta_and_g_direct(-std::numbers::ln2, sh, eta_tmp, g_tmp);
+    log_theta_out       = -std::numbers::ln2;
+    dlog_theta_deta_out = 1.0 / std::max(g_tmp, 1.0);
+    return;
+  }
+
+  // Safeguarded bracketed Newton inversion of eta(s, sh) == target_eta to
+  // full 1e-15 IEEE-754 machine precision (strictly consistent with
+  // excess_chem_potential!).
+  double lo = std::clamp(eta - 0.5 * sh * sh - 2.0, constants::log_theta_min,
+                         -1.0e-12);
+  double hi = -1.0e-12;
+  double s  = (eta < 0.0) ? std::clamp(eta + 0.5 * sh * sh, lo, -std::numbers::ln2)
+                          : std::clamp(-std::log1p(std::exp(-eta)),
+                                       -std::numbers::ln2, hi);
+  if (eta < 0.0) {
+    hi = -std::numbers::ln2;
+    lo = std::clamp(eta - 2.0, constants::log_theta_min, hi);
+  } else {
+    lo = -std::numbers::ln2;
+    hi = -1.0e-12;
+  }
+  s = std::clamp(s, lo, hi);
+
+  double g = 1.0;
+  for (int iter = 0; iter < 40; ++iter) {
+    double e_val = 0.0;
+    gf_eta_and_g_direct(s, sh, e_val, g);
+    const double f = e_val - eta;
+    if (f < 0.0) {
+      lo = std::max(lo, s);
+    } else {
+      hi = std::min(hi, s);
+    }
+    if (std::abs(f) <= 1.0e-15 * std::max(1.0, std::abs(eta)) ||
+        (hi - lo) <= 1.0e-15 * std::max(1.0, std::abs(s))) {
+      break;
+    }
+    double s_next = s - f / std::max(g, 1.0);
+    if (!std::isfinite(s_next) || s_next <= lo || s_next >= hi) {
+      s_next = 0.5 * (lo + hi);
+    }
+    s = s_next;
+  }
+
+  log_theta_out       = s;
+  dlog_theta_deta_out = 1.0 / std::max(g, 1.0);
 }
 
 double compute_mobility(const material_params &mat, bool is_electron,
@@ -263,10 +208,10 @@ double compute_mobility(const material_params &mat, bool is_electron,
     return mu0;
   }
 
-  const double abs_e    = std::min(std::abs(electric_field_v_m), 5.0e8);
-  const double sqrt_e   = smooth_sqrt_field(electric_field_v_m);
-  const double pf_beta  = is_electron ? mat.pf_beta_e : mat.pf_beta_h;
-  auto eval_pf          = [&]() noexcept -> double {
+  const double abs_e   = std::min(std::abs(electric_field_v_m), 5.0e8);
+  const double sqrt_e  = smooth_sqrt_field(electric_field_v_m);
+  const double pf_beta = is_electron ? mat.pf_beta_e : mat.pf_beta_h;
+  auto eval_pf         = [&]() noexcept -> double {
     if (pf_beta <= 0.0) {
       return mu0;
     }
@@ -313,7 +258,7 @@ double compute_mobility(const material_params &mat, bool is_electron,
                            (std::sqrt(1.0 + 0.8 * e_dimless * e_dimless) - 1.0),
                        0.0, 9.21)
           : 0.0;
-  const double g2     = std::exp(g2_exp);
+  const double g2      = std::exp(g2_exp);
   const double mu_egdm = mu0 * g1 * g2;
 
   if (sigma_hat < 2.15) {
@@ -325,10 +270,10 @@ double compute_mobility(const material_params &mat, bool is_electron,
 }
 
 double gauss_fermi_eta(double theta, double sigma_hat) noexcept {
-  const double t = std::clamp(theta, 1.0e-120, 1.0 - 1.0e-10);
+  const double t = std::clamp(theta, 1.0e-120, 1.0 - 1.0e-12);
   double eta     = 0.0;
   double g       = 1.0;
-  gf_eta_and_g_from_log_theta(std::log(t), std::max(sigma_hat, 0.0), eta, g);
+  gf_eta_and_g_direct(std::log(t), std::max(sigma_hat, 0.0), eta, g);
   return eta;
 }
 
@@ -337,14 +282,10 @@ double excess_chem_potential(double log_theta, double sigma_hat,
   if (mode == statistics_model::boltzmann) {
     return 0.0;
   }
-  const double sh = std::max(sigma_hat, 0.0);
-  const double s  = std::clamp(log_theta, constants::log_theta_min, -1.0e-10);
-  if (s + sh * sh < -32.0) {
-    return -0.5 * sh * sh;
-  }
-  double eta = 0.0;
-  double g   = 1.0;
-  gf_eta_and_g_from_log_theta(s, sh, eta, g);
+  const double s = std::clamp(log_theta, constants::log_theta_min, -1.0e-12);
+  double eta     = 0.0;
+  double g       = 1.0;
+  gf_eta_and_g_direct(s, std::max(sigma_hat, 0.0), eta, g);
   return eta - s;
 }
 
@@ -353,14 +294,10 @@ double excess_chem_potential_deriv(double log_theta, double sigma_hat,
   if (mode == statistics_model::boltzmann) {
     return 0.0;
   }
-  const double sh = std::max(sigma_hat, 0.0);
-  const double s  = std::clamp(log_theta, constants::log_theta_min, -1.0e-10);
-  if (s + sh * sh < -32.0) {
-    return 0.0;
-  }
-  double eta = 0.0;
-  double g   = 1.0;
-  gf_eta_and_g_from_log_theta(s, sh, eta, g);
+  const double s = std::clamp(log_theta, constants::log_theta_min, -1.0e-12);
+  double eta     = 0.0;
+  double g       = 1.0;
+  gf_eta_and_g_direct(s, std::max(sigma_hat, 0.0), eta, g);
   return std::max(0.0, g - 1.0);
 }
 
@@ -376,10 +313,10 @@ double invert_eta_to_log_theta(double target_eta, double sigma_hat,
 }
 
 double diffusion_enhancement_local(double theta, double sigma_hat) noexcept {
-  const double t = std::clamp(theta, 1.0e-120, 1.0 - 1.0e-10);
+  const double t = std::clamp(theta, 1.0e-120, 1.0 - 1.0e-12);
   double eta     = 0.0;
   double g       = 1.0;
-  gf_eta_and_g_from_log_theta(std::log(t), std::max(sigma_hat, 0.0), eta, g);
+  gf_eta_and_g_direct(std::log(t), std::max(sigma_hat, 0.0), eta, g);
   return std::max(g, 1.0);
 }
 
@@ -415,8 +352,8 @@ double reduced_langevin_rate(const material_params &mat, double mu_n_m2_vs,
   const double vt    = constants::thermal_voltage(std::max(temperature_k, 10.0));
   const double n0    = std::max(mat.dos_sites_m3, 1.0e24);
   const double arg   = -(eg_ev / vt) - gamma_n - gamma_p;
-  const double ni_sq = (arg > -650.0) ? (n0 * n0 * std::exp(std::min(arg, 50.0)))
-                                      : 0.0;
+  const double ni_sq =
+      (arg > -650.0) ? (n0 * n0 * std::exp(std::min(arg, 50.0))) : 0.0;
   return gamma_l * (n_m3 * p_m3 - ni_sq);
 }
 

@@ -1,7 +1,8 @@
 /**
  * @file bench.hpp
  * @author Aska Lyn
- * @brief Portable high-resolution micro-benchmark harness (namespace sim::utils)
+ * @brief Portable high-resolution micro-benchmark harness (namespace
+ * sim::utils)
  */
 #pragma once
 
@@ -63,8 +64,7 @@ struct bench_entry {
 void register_bench(const char *name, void (*fn)());
 void run_all_benchmarks(int warmup = 5, int iters = 50);
 
-template <typename t>
-inline void do_not_optimize(const t &value) noexcept {
+template <typename t> inline void do_not_optimize(const t &value) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
   asm volatile("" : : "g"(value) : "memory");
 #else

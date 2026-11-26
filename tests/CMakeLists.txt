@@ -12,8 +12,12 @@ function(oled_sim_add_catch_test target_name source_file)
     add_executable(${target_name} ${source_file})
     oled_sim_apply_compile_settings(${target_name})
     target_link_libraries(${target_name} PRIVATE oledsim ${OLED_SIM_CATCH2_TARGET})
-    target_compile_definitions(${target_name} PRIVATE ${OLED_SIM_CATCH2_DEFINE})
+    target_compile_definitions(${target_name} PRIVATE
+        ${OLED_SIM_CATCH2_DEFINE}
+        OLED_SIM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    )
     add_test(NAME ${target_name} COMMAND ${target_name})
+    set_tests_properties(${target_name} PROPERTIES LABELS "unit")
 endfunction()
 
 add_subdirectory(base)

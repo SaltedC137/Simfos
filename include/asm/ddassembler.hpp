@@ -53,7 +53,8 @@ public:
                               const device_stack &stack, const dd_config &cfg,
                               std::vector<linalg::vec3> &state) noexcept;
 
-  static void record_equilibrium_contact_fields(dd_system_workspace &ws) noexcept;
+  static void
+  record_equilibrium_contact_fields(dd_system_workspace &ws) noexcept;
 
   static double assemble_equilibrium_poisson(dd_system_workspace &ws,
                                              const dd_config &cfg) noexcept;

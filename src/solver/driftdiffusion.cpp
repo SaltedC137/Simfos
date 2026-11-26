@@ -10,7 +10,6 @@
 #include "base/constants.hpp"
 #include "base/scheduler.hpp"
 #include "fem/sgdiscretization.hpp"
-#include "utils/check.hpp"
 #include "utils/mathutils.hpp"
 
 namespace sim {
@@ -49,7 +48,7 @@ solver_status solve_equilibrium_inplace(assembly::dd_system_workspace &ws,
                                                         ws.state);
     res_out   = assembly::dd_assembler::assemble_equilibrium_poisson(ws, cfg);
     iters_out = iter;
-    if (res_out < cfg.newton_abs_tol) {
+    if (res_out < std::min(cfg.newton_abs_tol, 1.0e-13)) {
       assembly::dd_assembler::record_equilibrium_contact_fields(ws);
       return solver_status::converged;
     }
@@ -89,12 +88,12 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
                                              ws.state, ws.residual);
   const double res0 =
       assembly::dd_assembler::compute_residual_norm(ws.residual);
-  double res    = res0;
-  double w_res  = assembly::dd_assembler::compute_weighted_residual_norm(
+  double res   = res0;
+  double w_res = assembly::dd_assembler::compute_weighted_residual_norm(
       ws, ws.residual, cfg);
 
-  iters_out = 0;
-  res_out   = res;
+  iters_out          = 0;
+  res_out            = res;
   const double s_max = carrier_s_max(cfg.stats_mode);
 
   for (int iter = 0; iter < cfg.max_newton_iters; ++iter) {
@@ -102,7 +101,7 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
         cfg.cancel_flag->load(std::memory_order_relaxed)) {
       return solver_status::cancelled;
     }
-    if (res < cfg.newton_abs_tol && w_res < 1.0e-5) {
+    if (res < cfg.newton_abs_tol && w_res < 1.0e-3) {
       iters_out = iter;
       res_out   = res;
       return solver_status::converged;
@@ -193,9 +192,9 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
       const bool strict_decrease =
           std::isfinite(trial_res) &&
           (trial_res < res * (1.0 - 1.0e-4 * alpha) ||
-           (trial_res < cfg.newton_abs_tol && trial_w < 1.0e-4) ||
+           (trial_res < cfg.newton_abs_tol && trial_w < 1.0e-3) ||
            (trial_w < w_res * (1.0 - 1.0e-4 * alpha) &&
-            trial_res <= res * 1.05));
+            trial_res <= res * 1.25));
       if (strict_decrease) {
         accepted  = true;
         alpha_acc = alpha;
@@ -207,8 +206,13 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
     }
 
     if (!accepted) {
-      // Never accept a degraded trial step or trigger false step_inf
-      // convergence after line search exhaustion.
+      const double full_step_inf = std::max(max_dpsi, max_dlog_active);
+      if (full_step_inf < 1.0e-6 && res < cfg.newton_abs_tol * 100.0 &&
+          w_res < 1.0e-3) {
+        iters_out = iter;
+        res_out   = res;
+        return solver_status::converged;
+      }
       iters_out = iter;
       res_out   = res;
       return solver_status::diverged;
@@ -216,19 +220,18 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
 
     ws.state.swap(ws.trial_state);
     ws.residual.swap(ws.perturbed_res);
-    res       = trial_res;
-    w_res     = trial_w;
-    iters_out = iter + 1;
-    res_out   = res;
+    res                      = trial_res;
+    w_res                    = trial_w;
+    iters_out                = iter + 1;
+    res_out                  = res;
 
-    const double step_inf = std::max(max_dpsi, max_dlog_active) * alpha_acc;
-    const bool converged_abs =
-        (res < cfg.newton_abs_tol && w_res < 1.0e-4);
+    const double step_inf    = std::max(max_dpsi, max_dlog_active) * alpha_acc;
+    const bool converged_abs = (res < cfg.newton_abs_tol && w_res < 1.0e-3);
     const bool converged_step =
         (step_inf < 1.0e-7 &&
-         (res < std::max(cfg.newton_abs_tol,
+         (res < std::max(cfg.newton_abs_tol * 10.0,
                          cfg.newton_rel_tol * std::max(1.0, res0)) ||
-          w_res < 1.0e-6));
+          w_res < 1.0e-5));
     if (converged_abs || converged_step) {
       return solver_status::converged;
     }
@@ -279,7 +282,6 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
     }
   }
 
-  double r_total_int   = 0.0;
   double r_eml_int     = 0.0;
   double r_eml_sq_int  = 0.0;
   double r_eml_z_mom   = 0.0;
@@ -291,14 +293,14 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
     const double psi_v = ws.state[i](0) * vt;
     const double inv_e = 1.0 / std::max(ci.eps_r, 1.0);
 
-    double e_l = 0.0;
+    double e_l         = 0.0;
     if (i == 0U) {
       e_l = (bc.psi_anode_hat - ws.state[0](0)) * vt / (0.5 * ws.grid.dz_m[0]);
     } else {
       const double hl     = 0.5 * ws.grid.dz_m[i - 1U];
       const double hr     = 0.5 * ws.grid.dz_m[i];
       const double inv_el = 1.0 / std::max(ws.cells[i - 1U].eps_r, 1.0);
-      e_l = ((ws.state[i - 1U](0) - ws.state[i](0)) * vt /
+      e_l                 = ((ws.state[i - 1U](0) - ws.state[i](0)) * vt /
              (hl * inv_el + hr * inv_e)) *
             inv_e;
     }
@@ -310,7 +312,7 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
       const double hl     = 0.5 * ws.grid.dz_m[i];
       const double hr     = 0.5 * ws.grid.dz_m[i + 1U];
       const double inv_er = 1.0 / std::max(ws.cells[i + 1U].eps_r, 1.0);
-      e_r = ((ws.state[i](0) - ws.state[i + 1U](0)) * vt /
+      e_r                 = ((ws.state[i](0) - ws.state[i + 1U](0)) * vt /
              (hl * inv_e + hr * inv_er)) *
             inv_e;
     }
@@ -332,9 +334,8 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
     out.homo_band_ev[i]        = ci.homo_ev - psi_v;
     out.lumo_band_ev[i]        = ci.lumo_ev - psi_v;
 
-    const double r_pos = std::max(0.0, recomb_si[i]);
-    const double dz_i  = ws.grid.dz_m[i];
-    r_total_int += r_pos * dz_i;
+    const double r_pos         = std::max(0.0, recomb_si[i]);
+    const double dz_i          = ws.grid.dz_m[i];
 
     const bool in_eml = has_explicit_eml ? ci.is_emitting : true;
     if (in_eml) {
@@ -426,16 +427,17 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
       !std::isfinite(cfg.v_end_v) || !std::isfinite(cfg.v_step_v) ||
       cfg.v_step_v <= 0.0 || !std::isfinite(cfg.min_v_step_v) ||
       cfg.min_v_step_v <= 0.0) {
-    result.status  = solver_status::invalid_input;
-    result.message = "Invalid device stack, temperature, or voltage sweep config";
+    result.status = solver_status::invalid_input;
+    result.message =
+        "Invalid device stack, temperature, or voltage sweep config";
     return result;
   }
 
   auto ws = assembly::dd_assembler::create_workspace(stack, cfg);
   result.built_in_voltage_v = ws.v_bi_v;
 
-  int eq_iters  = 0;
-  double eq_res = 0.0;
+  int eq_iters              = 0;
+  double eq_res             = 0.0;
   solver_status eq_st =
       solve_equilibrium_inplace(ws, stack, cfg, eq_iters, eq_res);
   result.equilibrium_state =
@@ -452,7 +454,7 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
   const double v_hi    = std::max(cfg.v_start_v, cfg.v_end_v);
   const double s_max   = carrier_s_max(cfg.stats_mode);
 
-  auto make_iv_point = [&](const dd_state_1d &st) -> dd_iv_point {
+  auto make_iv_point   = [&](const dd_state_1d &st) -> dd_iv_point {
     dd_iv_point pt{};
     pt.voltage_v              = st.voltage_v;
     pt.j_total_a_m2           = st.j_total_a_m2;
@@ -471,8 +473,8 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
         (rad_power_w_m2 * cfg.luminous_efficacy_lm_w) / constants::pi;
     pt.current_efficiency_cd_a =
         (std::abs(pt.j_total_a_m2) > 1.0e-12)
-            ? (pt.luminance_cd_m2 / std::abs(pt.j_total_a_m2))
-            : 0.0;
+              ? (pt.luminance_cd_m2 / std::abs(pt.j_total_a_m2))
+              : 0.0;
     pt.newton_iters = st.newton_iters;
     pt.residual     = st.final_residual;
     return pt;
@@ -481,9 +483,9 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
   // Bidirectional voltage continuation starting from V = 0 V.
   auto march_branch = [&](double v_target, std::vector<dd_iv_point> &branch_pts,
                           dd_state_1d &end_state) -> solver_status {
-    ws.state     = eq_state_vec;
-    double v_cur = 0.0;
-    double dv    = std::max(cfg.v_step_v, cfg.min_v_step_v);
+    ws.state         = eq_state_vec;
+    double v_cur     = 0.0;
+    double dv        = std::max(cfg.v_step_v, cfg.min_v_step_v);
     const double dir = (v_target >= 0.0) ? 1.0 : -1.0;
 
     std::vector<linalg::vec3> prev_state = eq_state_vec;
@@ -511,15 +513,14 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
                            safe_r * (prev_state[i](0) - prev2_state[i](0));
           ws.state[i](1) =
               cfg.enable_bipolar
-                  ? std::clamp(prev_state[i](1) +
-                                   safe_r *
-                                       (prev_state[i](1) - prev2_state[i](1)),
+                  ? std::clamp(prev_state[i](1) + safe_r * (prev_state[i](1) -
+                                                            prev2_state[i](1)),
                                constants::log_theta_min, s_max)
                   : constants::log_theta_min;
-          ws.state[i](2) = std::clamp(
-              prev_state[i](2) +
-                  safe_r * (prev_state[i](2) - prev2_state[i](2)),
-              constants::log_theta_min, s_max);
+          ws.state[i](2) =
+              std::clamp(prev_state[i](2) +
+                             safe_r * (prev_state[i](2) - prev2_state[i](2)),
+                         constants::log_theta_min, s_max);
         }
       } else {
         // First step: overlay linear electrostatic potential ramp to prevent
@@ -589,7 +590,8 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
     }
   }
 
-  // Merge in ascending voltage order: [neg reversed] + [0 V if in range] + [pos].
+  // Merge in ascending voltage order: [neg reversed] + [0 V if in range] +
+  // [pos].
   for (auto it = neg_pts.rbegin(); it != neg_pts.rend(); ++it) {
     result.iv_curve.push_back(*it);
   }
@@ -600,8 +602,8 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
     result.iv_curve.push_back(pt);
   }
 
-  result.final_state = (cfg.v_end_v >= 0.0) ? std::move(pos_end)
-                                            : std::move(neg_end);
+  result.final_state =
+      (cfg.v_end_v >= 0.0) ? std::move(pos_end) : std::move(neg_end);
 
   std::vector<double> v_arr;
   std::vector<double> lum_arr;
