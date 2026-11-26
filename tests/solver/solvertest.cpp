@@ -97,7 +97,7 @@ sim::device_stack make_three_layer_oled_stack() {
   etl.material.dos_sigma_ev          = 0.08;
   etl.material.refractive_index_n    = 1.76;
 
-  st.layers = {htl, eml, etl};
+  st.layers                          = {htl, eml, etl};
   return st;
 }
 
@@ -105,7 +105,7 @@ sim::device_stack make_three_layer_oled_stack() {
 
 TEST_CASE("Multilayer heterojunction equilibrium has zero leakage current",
           "[solver][drift_diffusion]") {
-  const auto                  st = make_three_layer_oled_stack();
+  const auto st = make_three_layer_oled_stack();
   sim::drift_diffusion_solver solver;
 
   SECTION("Boltzmann statistics") {
@@ -147,15 +147,15 @@ TEST_CASE("Single-carrier hole-only SCLC matches analytical Mott-Gurney law",
   cfg.max_mesh_step_nm         = 5.0;
 
   sim::drift_diffusion_solver solver;
-  const auto                  res = solver.solve_jv_curve(st, cfg);
+  const auto res = solver.solve_jv_curve(st, cfg);
   REQUIRE(res.status == sim::solver_status::converged);
   REQUIRE(res.final_state.j_conservation_err < 1.0e-4);
 
   const double v_eval = res.final_state.voltage_v;
   const double j_mg   = (9.0 / 8.0) * sim::constants::vacuum_permittivity *
-                        eps_r * mu_h * v_eval * v_eval /
-                        (thick_m * thick_m * thick_m);
-  const double ratio  = res.final_state.j_total_a_m2 / j_mg;
+                      eps_r * mu_h * v_eval * v_eval /
+                      (thick_m * thick_m * thick_m);
+  const double ratio = res.final_state.j_total_a_m2 / j_mg;
   REQUIRE(ratio > 0.95);
   REQUIRE(ratio < 1.15);
 
@@ -171,8 +171,9 @@ TEST_CASE("Single-carrier hole-only SCLC matches analytical Mott-Gurney law",
   REQUIRE(quad_ratio < 4.3);
 }
 
-TEST_CASE("Bipolar 3-layer OLED satisfies current conservation and EML recombination",
-          "[solver][oled]") {
+TEST_CASE(
+    "Bipolar 3-layer OLED satisfies current conservation and EML recombination",
+    "[solver][oled]") {
   const auto st = make_three_layer_oled_stack();
 
   sim::dd_config cfg{};
@@ -183,7 +184,7 @@ TEST_CASE("Bipolar 3-layer OLED satisfies current conservation and EML recombina
   cfg.v_step_v      = 0.25;
 
   sim::oled_simulator engine;
-  const auto          full = engine.run_full_simulation(st, cfg);
+  const auto full = engine.run_full_simulation(st, cfg);
 
   REQUIRE(full.success);
   REQUIRE(full.electrical.status == sim::solver_status::converged);
@@ -206,13 +207,14 @@ TEST_CASE("Bipolar 3-layer OLED satisfies current conservation and EML recombina
   REQUIRE(full.eqe_max_percent < 45.0);
 }
 
-TEST_CASE("Prior material library, stack parser, and Tian 2020 Green1 inversion",
-          "[solver][inversion]") {
+TEST_CASE(
+    "Prior material library, stack parser, and Tian 2020 Green1 inversion",
+    "[solver][inversion]") {
   const std::filesystem::path prior_path =
       std::filesystem::path(OLED_SIM_SOURCE_DIR) / "config" /
       "prior_materials.json";
   sim::prior_material_library prior_lib;
-  std::string                 err;
+  std::string err;
   REQUIRE(prior_lib.load_from_file(prior_path.string(), &err));
   REQUIRE(prior_lib.size() >= 20);
   REQUIRE(prior_lib.lookup("TAPC").has_value());

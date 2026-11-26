@@ -14,7 +14,7 @@ using Catch::Detail::Approx;
 
 TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
           "[linalg]") {
-  const std::size_t                     n = 25;
+  const std::size_t n = 25;
   sim::linalg::block_tridiagonal_solver bts;
   bts.resize(n);
   bts.clear_matrices();
@@ -27,11 +27,11 @@ TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
   for (std::size_t i = 0; i < n; ++i) {
     // Mix O(1) Poisson rows with O(1e-40) minority carrier rows to verify
     // row equilibration stability.
-    const double      scale_row1 = 1.0e-40;
+    const double scale_row1 = 1.0e-40;
     sim::linalg::mat3 d;
     d << 4.0 + 0.1 * static_cast<double>(i), -0.3, 0.2, -0.2 * scale_row1,
         5.0 * scale_row1, -0.4 * scale_row1, 0.1, -0.1, 3.5;
-    bts.diag(i) = d;
+    bts.diag(i)                                         = d;
     dense.block<3, 3>(static_cast<Eigen::Index>(3 * i),
                       static_cast<Eigen::Index>(3 * i)) = d;
 
@@ -44,7 +44,7 @@ TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
       sim::linalg::mat3 l;
       l << -0.5, 0.05, 0.0, 0.0, -0.6 * scale_row1, 0.02 * scale_row1, 0.01,
           0.0, -0.4;
-      bts.lower(i) = l;
+      bts.lower(i)                                              = l;
       dense.block<3, 3>(static_cast<Eigen::Index>(3 * i),
                         static_cast<Eigen::Index>(3 * (i - 1))) = l;
     }
@@ -52,7 +52,7 @@ TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
       sim::linalg::mat3 u;
       u << -0.4, 0.0, 0.03, 0.02 * scale_row1, -0.5 * scale_row1, 0.0, 0.0,
           -0.04, -0.3;
-      bts.upper(i) = u;
+      bts.upper(i)                                              = u;
       dense.block<3, 3>(static_cast<Eigen::Index>(3 * i),
                         static_cast<Eigen::Index>(3 * (i + 1))) = u;
     }
@@ -63,10 +63,9 @@ TEST_CASE("Block-Thomas 3x3 solver matches dense LU and handles equilibration",
 
   // Verify A * sol == rhs residual to machine precision.
   for (std::size_t i = 0; i < n; ++i) {
-    Eigen::Vector3d ax =
-        dense.block<3, 3>(static_cast<Eigen::Index>(3 * i),
-                          static_cast<Eigen::Index>(3 * i)) *
-        sol[i];
+    Eigen::Vector3d ax = dense.block<3, 3>(static_cast<Eigen::Index>(3 * i),
+                                           static_cast<Eigen::Index>(3 * i)) *
+                         sol[i];
     if (i > 0) {
       ax += dense.block<3, 3>(static_cast<Eigen::Index>(3 * i),
                               static_cast<Eigen::Index>(3 * (i - 1))) *

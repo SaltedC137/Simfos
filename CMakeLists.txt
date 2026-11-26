@@ -201,11 +201,11 @@ if(BUILD_OLED_SIM_TESTS)
 endif()
 
 if(BUILD_OLED_SIM_CLI)
-    add_executable(oled_sim_cli
+    add_executable(oledsim_cli
         cli/main.cpp
     )
-    oled_sim_apply_compile_settings(oled_sim_cli)
-    target_link_libraries(oled_sim_cli PRIVATE oledsim)
+    oled_sim_apply_compile_settings(oledsim_cli)
+    target_link_libraries(oledsim_cli PRIVATE oledsim)
 endif()
 
 if(BUILD_OLED_SIM_PYTHON AND TARGET pybind11::module)

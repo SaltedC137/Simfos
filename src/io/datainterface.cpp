@@ -21,24 +21,33 @@ layer_role parse_role(const std::string &r) {
   std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });
-  if (low == "anode")
+  if (low == "anode") {
     return layer_role::anode;
-  if (low == "hil")
+  }
+  if (low == "hil") {
     return layer_role::hil;
-  if (low == "htl")
+  }
+  if (low == "htl") {
     return layer_role::htl;
-  if (low == "ebl")
+  }
+  if (low == "ebl") {
     return layer_role::ebl;
-  if (low == "eml" || low == "emitter" || low == "host")
+  }
+  if (low == "eml" || low == "emitter" || low == "host") {
     return layer_role::eml;
-  if (low == "hbl")
+  }
+  if (low == "hbl") {
     return layer_role::hbl;
-  if (low == "etl")
+  }
+  if (low == "etl") {
     return layer_role::etl;
-  if (low == "eil")
+  }
+  if (low == "eil") {
     return layer_role::eil;
-  if (low == "cathode")
+  }
+  if (low == "cathode") {
     return layer_role::cathode;
+  }
   return layer_role::unknown;
 }
 
@@ -228,7 +237,9 @@ std::vector<std::string> json_literature_provider::list_device_labels() const {
         }
       }
     }
-  } catch (...) {
+  } catch (const std::exception &exc) {
+    LOG(WARNING) << "Failed to parse device labels from "
+                 << literature_json_path_ << ": " << exc.what();
   }
   return labels;
 }
@@ -261,14 +272,16 @@ assembled_device_bundle json_literature_provider::parse_stack_string(
     // 1. Literature materials take precedence.
     std::string norm;
     for (unsigned char c : name) {
-      if (std::isalnum(c))
+      if (std::isalnum(c)) {
         norm.push_back(static_cast<char>(std::tolower(c)));
+      }
     }
     for (const auto &kv : lit_materials) {
       std::string kn;
       for (unsigned char c : kv.first) {
-        if (std::isalnum(c))
+        if (std::isalnum(c)) {
           kn.push_back(static_cast<char>(std::tolower(c)));
+        }
       }
       if (kn == norm) {
         return kv.second;
@@ -339,8 +352,9 @@ assembled_device_bundle json_literature_provider::parse_stack_string(
     // injection.
     if (low_name == "hat-cn" || low_name == "hatcn") {
       bundle.stack.anode_work_func_ev = -5.35;
-      bundle.warnings.push_back("Folded charge-generation HIL 'HAT-CN' into "
-                                "effective anode injection level (-5.35 eV)");
+      bundle.warnings.emplace_back(
+          "Folded charge-generation HIL 'HAT-CN' into "
+          "effective anode injection level (-5.35 eV)");
       continue;
     }
 
@@ -355,8 +369,9 @@ assembled_device_bundle json_literature_provider::parse_stack_string(
       std::string cpart;
       while (std::getline(cs, cpart, ':')) {
         const std::string ct = trim_ws(cpart);
-        if (!ct.empty())
+        if (!ct.empty()) {
           comps.push_back(ct);
+        }
       }
 
       // Start from direct blend match in literature if available (e.g.
@@ -369,12 +384,15 @@ assembled_device_bundle json_literature_provider::parse_stack_string(
       std::optional<material_params> donor_m;
       std::optional<material_params> acceptor_m;
       std::optional<material_params> dopant_m;
-      if (comps.size() >= 1)
+      if (!comps.empty()) {
         donor_m = find_mat(comps[0]);
-      if (comps.size() >= 2)
+      }
+      if (comps.size() >= 2) {
         acceptor_m = find_mat(comps[1]);
-      if (comps.size() >= 3)
+      }
+      if (comps.size() >= 3) {
         dopant_m = find_mat(comps[2]);
+      }
 
       // Exciplex / bipolar host effective-medium rule:
       // Hole channel follows highest HOMO (donor), electron channel follows
@@ -417,10 +435,12 @@ assembled_device_bundle json_literature_provider::parse_stack_string(
           return static_cast<char>(std::tolower(c));
         });
         if (lk.find(low_name) != std::string::npos) {
-          if (kv.second.lambda_em_nm > 380.0)
+          if (kv.second.lambda_em_nm > 380.0) {
             eff.lambda_em_nm = kv.second.lambda_em_nm;
-          if (kv.second.t1_ev > 0.5)
+          }
+          if (kv.second.t1_ev > 0.5) {
             eff.t1_ev = kv.second.t1_ev;
+          }
           if (kv.second.plqy > 0.0 &&
               kv.second.provenance.find("lit_plqy") != std::string::npos) {
             eff.plqy = kv.second.plqy;
@@ -496,8 +516,9 @@ json_literature_provider::load_device(const std::string &device_label) const {
     if (data.contains("materials") && data["materials"].is_array()) {
       for (const auto &m : data["materials"]) {
         const std::string sname = m.value("sample_name", "");
-        if (sname.empty())
+        if (sname.empty()) {
           continue;
+        }
 
         material_params mp =
             prior_lib_.lookup(sname).value_or(material_params{});
@@ -570,8 +591,9 @@ json_literature_provider::load_device(const std::string &device_label) const {
       }
       if (dev.contains("EQE") && dev["EQE"].is_array()) {
         for (const auto &obs : dev["EQE"]) {
-          if (!obs.contains("value") || !obs["value"].is_number())
+          if (!obs.contains("value") || !obs["value"].is_number()) {
             continue;
+          }
           const double val       = obs["value"].get<double>();
           const std::string cond = obs.value("conditions", "");
           if (cond.find("1000") != std::string::npos) {

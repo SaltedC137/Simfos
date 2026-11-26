@@ -45,7 +45,7 @@ sim::device_stack make_green_cavity_stack() {
   etl.thickness_nm                = 45.0;
   etl.material.refractive_index_n = 1.76;
 
-  st.layers = {htl, eml, etl};
+  st.layers                       = {htl, eml, etl};
   return st;
 }
 
@@ -54,15 +54,15 @@ sim::device_stack make_green_cavity_stack() {
 TEST_CASE("CUDA GPU 4-region Optical TMM matches CPU solver", "[cuda][tmm]") {
   REQUIRE(sim::oled_simulator::has_cuda_backend());
 
-  const auto      st = make_green_cavity_stack();
+  const auto st = make_green_cavity_stack();
   sim::tmm_config cfg_cpu{};
   cfg_cpu.use_gpu_if_avail = false;
   sim::tmm_config cfg_gpu  = cfg_cpu;
   cfg_gpu.use_gpu_if_avail = true;
 
   sim::optical_tmm_solver tmm;
-  const auto              r_cpu = tmm.solve(st, cfg_cpu);
-  const auto              r_gpu = tmm.solve(st, cfg_gpu);
+  const auto r_cpu = tmm.solve(st, cfg_cpu);
+  const auto r_gpu = tmm.solve(st, cfg_gpu);
 
   REQUIRE(r_cpu.success);
   REQUIRE(r_gpu.success);
@@ -78,9 +78,9 @@ TEST_CASE("CUDA Batched 3x3 Block-Thomas GPU solver matches CPU Eigen3",
           "[cuda][linalg]") {
   REQUIRE(sim::oled_simulator::has_cuda_backend());
 
-  constexpr int       batch   = 128;
-  constexpr int       n_cells = 48;
-  const std::size_t   total_b = static_cast<std::size_t>(batch * n_cells);
+  constexpr int batch       = 128;
+  constexpr int n_cells     = 48;
+  const std::size_t total_b = static_cast<std::size_t>(batch * n_cells);
   std::vector<double> lo(total_b * 9U, 0.0);
   std::vector<double> di(total_b * 9U, 0.0);
   std::vector<double> up(total_b * 9U, 0.0);
@@ -113,9 +113,9 @@ TEST_CASE("CUDA Batched 3x3 Block-Thomas GPU solver matches CPU Eigen3",
     }
   }
 
-  const int rc = oled_sim_cuda_batch_block_thomas(
-      batch, n_cells, lo.data(), di.data(), up.data(), rh.data(),
-      sol_gpu.data());
+  const int rc =
+      oled_sim_cuda_batch_block_thomas(batch, n_cells, lo.data(), di.data(),
+                                       up.data(), rh.data(), sol_gpu.data());
   REQUIRE(rc == 0);
 
   for (int b : {0, batch / 2, batch - 1}) {

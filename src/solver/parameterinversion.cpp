@@ -95,8 +95,9 @@ double compute_loss(const simulation_result &sim_res,
     double jv_err = 0.0;
     int cnt       = 0;
     for (const auto &[v_exp, j_exp] : target.jv_exp_v_ma_cm2) {
-      if (j_exp <= 0.0)
+      if (j_exp <= 0.0) {
         continue;
+      }
       // Linear interpolation of simulated J at v_exp.
       const auto &curve = sim_res.electrical.iv_curve;
       for (std::size_t i = 1; i < curve.size(); ++i) {
@@ -207,11 +208,12 @@ inversion_result parameter_inverter::invert(
     simplex[0].x = seed;
     simplex[0].f = evaluate_candidate(seed);
     for (int d = 0; d < k_dim; ++d) {
-      param_vec v = seed;
-      v[static_cast<std::size_t>(d)] += step[static_cast<std::size_t>(d)];
-      v                                          = clamp_params(v, inv_cfg);
-      simplex[static_cast<std::size_t>(d + 1)].x = v;
-      simplex[static_cast<std::size_t>(d + 1)].f = evaluate_candidate(v);
+      const auto du = static_cast<std::size_t>(d);
+      param_vec  v  = seed;
+      v[du] += step[du];
+      v                  = clamp_params(v, inv_cfg);
+      simplex[du + 1U].x = v;
+      simplex[du + 1U].f = evaluate_candidate(v);
     }
 
     int local_evals = k_dim + 1;

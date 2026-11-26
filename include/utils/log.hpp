@@ -60,6 +60,7 @@ inline constexpr log_level log_fatal   = log_level::fatal;
 #define SIM_LOG_LEVEL_ERROR ::sim::utils::log_level::error
 #define SIM_LOG_LEVEL_FATAL ::sim::utils::log_level::fatal
 
+// NOLINTBEGIN(bugprone-macro-parentheses)
 #define LOG(level)                                                             \
   (SIM_LOG_LEVEL_##level < ::sim::utils::get_log_level())                      \
       ? static_cast<void>(0)                                                   \
@@ -76,3 +77,4 @@ inline constexpr log_level log_fatal   = log_level::fatal;
             ::sim::utils::log_message(SIM_LOG_LEVEL_##level, __FILE__,         \
                                       __LINE__)                                \
                 .stream()
+// NOLINTEND(bugprone-macro-parentheses)

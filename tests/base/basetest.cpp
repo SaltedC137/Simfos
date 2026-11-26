@@ -41,13 +41,14 @@ TEST_CASE("Bernoulli function and derivative are overflow-safe and exact",
   }
 }
 
-TEST_CASE("Organic constitutive models (Poole-Frenkel, Pasveer EGDM, Gauss-Fermi)",
-          "[base][constitutive]") {
+TEST_CASE(
+    "Organic constitutive models (Poole-Frenkel, Pasveer EGDM, Gauss-Fermi)",
+    "[base][constitutive]") {
   sim::material_params mat{};
-  mat.mu_h_m2_vs   = 1.0e-8;
-  mat.pf_beta_h    = 2.0e-4;
-  mat.dos_sigma_ev = 0.08;
-  mat.dos_sites_m3 = 1.0e27;
+  mat.mu_h_m2_vs        = 1.0e-8;
+  mat.pf_beta_h         = 2.0e-4;
+  mat.dos_sigma_ev      = 0.08;
+  mat.dos_sites_m3      = 1.0e27;
 
   const double mu_const = sim::compute_mobility(
       mat, false, 1.0e7, 1.0e23, 300.0, sim::mobility_model::constant);

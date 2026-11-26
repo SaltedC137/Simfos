@@ -32,20 +32,21 @@ sim::device_stack make_multilayer_stack() {
 
 } // namespace
 
-TEST_CASE("All 4 1D TCAD mesh grading modes preserve interfaces and grading guard",
-          "[mesh]") {
+TEST_CASE(
+    "All 4 1D TCAD mesh grading modes preserve interfaces and grading guard",
+    "[mesh]") {
   const auto st = make_multilayer_stack();
 
-  for (auto mode : {sim::mesh_grading_mode::uniform,
-                    sim::mesh_grading_mode::tanh_interface,
-                    sim::mesh_grading_mode::geometric_interface,
-                    sim::mesh_grading_mode::debye_adaptive}) {
+  for (auto mode :
+       {sim::mesh_grading_mode::uniform, sim::mesh_grading_mode::tanh_interface,
+        sim::mesh_grading_mode::geometric_interface,
+        sim::mesh_grading_mode::debye_adaptive}) {
     sim::dd_config cfg{};
     cfg.mesh_mode         = mode;
     cfg.max_grading_ratio = 1.35;
 
-    const auto m   = sim::mesh::build_heterojunction_mesh(st, cfg);
-    const auto rep = m.inspect_quality();
+    const auto m          = sim::mesh::build_heterojunction_mesh(st, cfg);
+    const auto rep        = m.inspect_quality();
     REQUIRE(rep.num_cells >= 36);
     REQUIRE(rep.num_interfaces == 2);
     REQUIRE(rep.total_length_nm == Approx(105.0).margin(1e-6));
@@ -61,19 +62,21 @@ TEST_CASE("All 4 1D TCAD mesh grading modes preserve interfaces and grading guar
   }
 }
 
-TEST_CASE("Adaptive recombination-zone refinement preserves length and interfaces",
-          "[mesh]") {
-  const auto     st = make_multilayer_stack();
+TEST_CASE(
+    "Adaptive recombination-zone refinement preserves length and interfaces",
+    "[mesh]") {
+  const auto st = make_multilayer_stack();
   sim::dd_config cfg{};
   cfg.mesh_mode        = sim::mesh_grading_mode::uniform;
   cfg.max_mesh_step_nm = 2.0;
 
-  const auto coarse  = sim::mesh::build_heterojunction_mesh(st, cfg);
-  const auto refined = sim::mesh::refine_mesh_around_zone(
+  const auto coarse    = sim::mesh::build_heterojunction_mesh(st, cfg);
+  const auto refined   = sim::mesh::refine_mesh_around_zone(
       coarse, 47.5 * sim::constants::nm_to_m, 7.5 * sim::constants::nm_to_m,
       0.4 * sim::constants::nm_to_m, 1.35);
 
   REQUIRE(refined.num_cells() > coarse.num_cells());
-  REQUIRE(refined.total_length_m == Approx(coarse.total_length_m).margin(1e-12));
+  REQUIRE(refined.total_length_m ==
+          Approx(coarse.total_length_m).margin(1e-12));
   REQUIRE(refined.inspect_quality().num_interfaces == 2);
 }
