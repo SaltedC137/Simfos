@@ -2,21 +2,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <string>
 
-#ifdef OLED_SIM_HAS_TBB
-#include <tbb/parallel_for.h>
-#endif
-
 #include "asm/ddassembler.hpp"
 #include "base/constants.hpp"
+#include "base/scheduler.hpp"
 #include "fem/sgdiscretization.hpp"
 #include "utils/check.hpp"
 #include "utils/mathutils.hpp"
 
 namespace sim {
 namespace {
+
+inline double carrier_s_max(statistics_model mode) noexcept {
+  return (mode == statistics_model::boltzmann) ? 6.0 : -1.0e-7;
+}
 
 solver_status solve_equilibrium_inplace(assembly::dd_system_workspace &ws,
                                         const device_stack &stack,
@@ -26,7 +28,9 @@ solver_status solve_equilibrium_inplace(assembly::dd_system_workspace &ws,
   const double vt     = ws.scale.voltage_scale_v;
   const double psi_a  = -ws.v_bi_v / vt;
 
-  CHECK_GT(ws.grid.num_cells(), 0U) << "Empty mesh in equilibrium solver";
+  if (n == 0U) {
+    return solver_status::invalid_input;
+  }
   for (std::size_t i = 0; i < n; ++i) {
     const double frac = ws.grid.z_m[i] / ws.grid.total_length_m;
     ws.state[i](0)    = psi_a * (1.0 - frac);
@@ -46,6 +50,7 @@ solver_status solve_equilibrium_inplace(assembly::dd_system_workspace &ws,
     res_out   = assembly::dd_assembler::assemble_equilibrium_poisson(ws, cfg);
     iters_out = iter;
     if (res_out < cfg.newton_abs_tol) {
+      assembly::dd_assembler::record_equilibrium_contact_fields(ws);
       return solver_status::converged;
     }
 
@@ -65,11 +70,13 @@ solver_status solve_equilibrium_inplace(assembly::dd_system_workspace &ws,
     if (max_step < 1.0e-10) {
       assembly::dd_assembler::update_equilibrium_carriers(ws, stack, cfg,
                                                           ws.state);
+      assembly::dd_assembler::record_equilibrium_contact_fields(ws);
       return solver_status::converged;
     }
   }
 
   assembly::dd_assembler::update_equilibrium_carriers(ws, stack, cfg, ws.state);
+  assembly::dd_assembler::record_equilibrium_contact_fields(ws);
   return solver_status::max_iterations;
 }
 
@@ -82,61 +89,96 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
                                              ws.state, ws.residual);
   const double res0 =
       assembly::dd_assembler::compute_residual_norm(ws.residual);
-  double res = res0;
+  double res    = res0;
+  double w_res  = assembly::dd_assembler::compute_weighted_residual_norm(
+      ws, ws.residual, cfg);
 
-  iters_out  = 0;
-  res_out    = res;
+  iters_out = 0;
+  res_out   = res;
+  const double s_max = carrier_s_max(cfg.stats_mode);
 
   for (int iter = 0; iter < cfg.max_newton_iters; ++iter) {
     if (cfg.cancel_flag != nullptr &&
         cfg.cancel_flag->load(std::memory_order_relaxed)) {
       return solver_status::cancelled;
     }
-    if (res < cfg.newton_abs_tol) {
+    if (res < cfg.newton_abs_tol && w_res < 1.0e-5) {
       iters_out = iter;
       res_out   = res;
       return solver_status::converged;
     }
 
-    assembly::dd_assembler::assemble_jacobian_3color(ws, stack, cfg, voltage_v);
+    if (cfg.use_analytic_jacobian) {
+      assembly::dd_assembler::assemble_jacobian_analytic(ws, stack, cfg,
+                                                         voltage_v);
+    } else {
+      assembly::dd_assembler::assemble_jacobian_3color(ws, stack, cfg,
+                                                       voltage_v);
+    }
 
     if (!ws.coupled_linear_solver.solve(ws.delta)) {
-      for (std::size_t i = 0; i < n; ++i) {
-        ws.coupled_linear_solver.diag(i) += 1.0e-12 * linalg::mat3::Identity();
+      // Non-destructive equilibration preserves original Jacobian blocks, so
+      // Levenberg-Marquardt diagonal regularization is exact.
+      bool ok = false;
+      for (double reg : {1.0e-12, 1.0e-9, 1.0e-6}) {
+        for (std::size_t i = 0; i < n; ++i) {
+          ws.coupled_linear_solver.diag(i) += reg * linalg::mat3::Identity();
+        }
+        if (ws.coupled_linear_solver.solve(ws.delta)) {
+          ok = true;
+          break;
+        }
       }
-      if (!ws.coupled_linear_solver.solve(ws.delta)) {
+      if (!ok) {
         iters_out = iter;
         res_out   = res;
         return solver_status::diverged;
       }
     }
 
-    double max_dpsi = 0.0;
-    double max_dlog = 0.0;
+    // Compute active-variable step norms: ignore clamped minority cells pinned
+    // at log_theta_min moving further below floor so they don't stall global
+    // damping (P1-1).
+    double max_dpsi        = 0.0;
+    double max_dlog_active = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
       max_dpsi = std::max(max_dpsi, std::abs(ws.delta[i](0)));
-      max_dlog = std::max(max_dlog, std::abs(ws.delta[i](1)));
-      max_dlog = std::max(max_dlog, std::abs(ws.delta[i](2)));
+      if (cfg.enable_bipolar) {
+        const bool pinned_n =
+            (ws.state[i](1) <= constants::log_theta_min + 1.0e-6 &&
+             ws.delta[i](1) < 0.0);
+        if (!pinned_n) {
+          max_dlog_active = std::max(max_dlog_active, std::abs(ws.delta[i](1)));
+        }
+      }
+      const bool pinned_p =
+          (ws.state[i](2) <= constants::log_theta_min + 1.0e-6 &&
+           ws.delta[i](2) < 0.0);
+      if (!pinned_p) {
+        max_dlog_active = std::max(max_dlog_active, std::abs(ws.delta[i](2)));
+      }
     }
 
     double alpha = 1.0;
     if (max_dpsi > cfg.max_dpsi_vt) {
       alpha = std::min(alpha, cfg.max_dpsi_vt / max_dpsi);
     }
-    if (max_dlog > cfg.max_dlog_carrier) {
-      alpha = std::min(alpha, cfg.max_dlog_carrier / max_dlog);
+    if (max_dlog_active > cfg.max_dlog_carrier) {
+      alpha = std::min(alpha, cfg.max_dlog_carrier / max_dlog_active);
     }
 
     bool accepted    = false;
+    double alpha_acc = alpha;
     double trial_res = res;
-    const double s_max =
-        (cfg.stats_mode == statistics_model::boltzmann) ? 6.0 : -1.0e-7;
+    double trial_w   = w_res;
     for (int ls = 0; ls < 12; ++ls) {
       for (std::size_t i = 0; i < n; ++i) {
         ws.trial_state[i](0) = ws.state[i](0) + alpha * ws.delta[i](0);
         ws.trial_state[i](1) =
-            std::clamp(ws.state[i](1) + alpha * ws.delta[i](1),
-                       constants::log_theta_min, s_max);
+            cfg.enable_bipolar
+                ? std::clamp(ws.state[i](1) + alpha * ws.delta[i](1),
+                             constants::log_theta_min, s_max)
+                : constants::log_theta_min;
         ws.trial_state[i](2) =
             std::clamp(ws.state[i](2) + alpha * ws.delta[i](2),
                        constants::log_theta_min, s_max);
@@ -145,16 +187,28 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
           ws, stack, cfg, voltage_v, ws.trial_state, ws.perturbed_res);
       trial_res =
           assembly::dd_assembler::compute_residual_norm(ws.perturbed_res);
-      if (std::isfinite(trial_res) &&
+      trial_w = assembly::dd_assembler::compute_weighted_residual_norm(
+          ws, ws.perturbed_res, cfg);
+
+      const bool strict_decrease =
+          std::isfinite(trial_res) &&
           (trial_res < res * (1.0 - 1.0e-4 * alpha) ||
-           trial_res < cfg.newton_abs_tol)) {
-        accepted = true;
+           (trial_res < cfg.newton_abs_tol && trial_w < 1.0e-4) ||
+           (trial_w < w_res * (1.0 - 1.0e-4 * alpha) &&
+            trial_res <= res * 1.05));
+      if (strict_decrease) {
+        accepted  = true;
+        alpha_acc = alpha;
         break;
       }
-      alpha *= 0.5;
+      if (ls + 1 < 12) {
+        alpha *= 0.5;
+      }
     }
 
-    if (!accepted && (!std::isfinite(trial_res) || trial_res > res * 2.0)) {
+    if (!accepted) {
+      // Never accept a degraded trial step or trigger false step_inf
+      // convergence after line search exhaustion.
       iters_out = iter;
       res_out   = res;
       return solver_status::diverged;
@@ -162,15 +216,20 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
 
     ws.state.swap(ws.trial_state);
     ws.residual.swap(ws.perturbed_res);
-    res                   = trial_res;
-    iters_out             = iter + 1;
-    res_out               = res;
+    res       = trial_res;
+    w_res     = trial_w;
+    iters_out = iter + 1;
+    res_out   = res;
 
-    const double step_inf = std::max(max_dpsi, max_dlog) * alpha;
-    if ((step_inf < 1.0e-7 &&
-         res < std::max(cfg.newton_abs_tol,
-                        cfg.newton_rel_tol * std::max(1.0, res0))) ||
-        res < cfg.newton_abs_tol) {
+    const double step_inf = std::max(max_dpsi, max_dlog_active) * alpha_acc;
+    const bool converged_abs =
+        (res < cfg.newton_abs_tol && w_res < 1.0e-4);
+    const bool converged_step =
+        (step_inf < 1.0e-7 &&
+         (res < std::max(cfg.newton_abs_tol,
+                         cfg.newton_rel_tol * std::max(1.0, res0)) ||
+          w_res < 1.0e-6));
+    if (converged_abs || converged_step) {
       return solver_status::converged;
     }
   }
@@ -191,7 +250,8 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
                                              &jp_hat, &recomb_si);
 
   const fem::contact_boundary bc = fem::compute_contact_boundary(
-      ws.grid, ws.scale, ws.cells, stack, cfg, ws.v_bi_v, voltage_v, ws.state);
+      ws.grid, ws.scale, ws.cells, stack, cfg, ws.v_bi_v, voltage_v, ws.state,
+      ws.e_anode_eq_v_m, ws.e_cathode_eq_v_m);
 
   dd_state_1d out{};
   out.voltage_v      = voltage_v;
@@ -211,38 +271,79 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
   out.homo_band_ev.resize(n);
   out.lumo_band_ev.resize(n);
 
-  double r_integral = 0.0;
-  double r_z_moment = 0.0;
+  bool has_explicit_eml = false;
+  for (const auto &ci : ws.cells) {
+    if (ci.is_emitting) {
+      has_explicit_eml = true;
+      break;
+    }
+  }
+
+  double r_total_int   = 0.0;
+  double r_eml_int     = 0.0;
+  double r_eml_sq_int  = 0.0;
+  double r_eml_z_mom   = 0.0;
+  double r_eml_pol_mom = 0.0;
+  double eml_thick_sum = 0.0;
 
   for (std::size_t i = 0; i < n; ++i) {
     const auto &ci     = ws.cells[i];
     const double psi_v = ws.state[i](0) * vt;
-    const double psi_l = (i == 0 ? bc.psi_anode_hat : ws.state[i - 1](0)) * vt;
-    const double psi_r =
-        (i + 1 == n ? bc.psi_cathode_hat : ws.state[i + 1](0)) * vt;
-    const double dl =
-        (i == 0) ? (0.5 * ws.grid.dz_m[0]) : ws.grid.edge_dist_m[i - 1];
-    const double dr =
-        (i + 1 == n) ? (0.5 * ws.grid.dz_m[n - 1]) : ws.grid.edge_dist_m[i];
+    const double inv_e = 1.0 / std::max(ci.eps_r, 1.0);
 
-    out.z_nm[i]          = ws.grid.z_m[i] / constants::nm_to_m;
-    out.dz_nm[i]         = ws.grid.dz_m[i] / constants::nm_to_m;
-    out.layer_indices[i] = ci.layer_idx;
-    out.potential_v[i]   = psi_v;
-    out.electric_field_v_m[i] =
-        0.5 * ((psi_l - psi_v) / dl + (psi_v - psi_r) / dr);
-    out.electron_density_m3[i] =
+    double e_l = 0.0;
+    if (i == 0U) {
+      e_l = (bc.psi_anode_hat - ws.state[0](0)) * vt / (0.5 * ws.grid.dz_m[0]);
+    } else {
+      const double hl     = 0.5 * ws.grid.dz_m[i - 1U];
+      const double hr     = 0.5 * ws.grid.dz_m[i];
+      const double inv_el = 1.0 / std::max(ws.cells[i - 1U].eps_r, 1.0);
+      e_l = ((ws.state[i - 1U](0) - ws.state[i](0)) * vt /
+             (hl * inv_el + hr * inv_e)) *
+            inv_e;
+    }
+    double e_r = 0.0;
+    if (i + 1U == n) {
+      e_r = (ws.state[n - 1U](0) - bc.psi_cathode_hat) * vt /
+            (0.5 * ws.grid.dz_m[n - 1U]);
+    } else {
+      const double hl     = 0.5 * ws.grid.dz_m[i];
+      const double hr     = 0.5 * ws.grid.dz_m[i + 1U];
+      const double inv_er = 1.0 / std::max(ws.cells[i + 1U].eps_r, 1.0);
+      e_r = ((ws.state[i](0) - ws.state[i + 1U](0)) * vt /
+             (hl * inv_e + hr * inv_er)) *
+            inv_e;
+    }
+
+    const double n_m3 =
         cfg.enable_bipolar
             ? (ci.n0_hat * ws.scale.density_scale_m3 * std::exp(ws.state[i](1)))
             : 0.0;
-    out.hole_density_m3[i] =
+    const double p_m3 =
         ci.n0_hat * ws.scale.density_scale_m3 * std::exp(ws.state[i](2));
-    out.homo_band_ev[i] = ci.homo_ev - psi_v;
-    out.lumo_band_ev[i] = ci.lumo_ev - psi_v;
 
-    const double r_pos  = std::max(0.0, recomb_si[i]);
-    r_integral += r_pos * ws.grid.dz_m[i];
-    r_z_moment += r_pos * ws.grid.z_m[i] * ws.grid.dz_m[i];
+    out.z_nm[i]                = ws.grid.z_m[i] / constants::nm_to_m;
+    out.dz_nm[i]               = ws.grid.dz_m[i] / constants::nm_to_m;
+    out.layer_indices[i]       = ci.layer_idx;
+    out.potential_v[i]         = psi_v;
+    out.electric_field_v_m[i]  = 0.5 * (e_l + e_r);
+    out.electron_density_m3[i] = n_m3;
+    out.hole_density_m3[i]     = p_m3;
+    out.homo_band_ev[i]        = ci.homo_ev - psi_v;
+    out.lumo_band_ev[i]        = ci.lumo_ev - psi_v;
+
+    const double r_pos = std::max(0.0, recomb_si[i]);
+    const double dz_i  = ws.grid.dz_m[i];
+    r_total_int += r_pos * dz_i;
+
+    const bool in_eml = has_explicit_eml ? ci.is_emitting : true;
+    if (in_eml) {
+      eml_thick_sum += dz_i;
+      r_eml_int += r_pos * dz_i;
+      r_eml_sq_int += r_pos * r_pos * dz_i;
+      r_eml_z_mom += r_pos * ws.grid.z_m[i] * dz_i;
+      r_eml_pol_mom += r_pos * (n_m3 + p_m3) * dz_i;
+    }
   }
 
   double j_sum = 0.0;
@@ -254,26 +355,53 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
     j_min = std::min(j_min, jf);
     j_max = std::max(j_max, jf);
   }
-  out.j_total_a_m2       = j_sum / static_cast<double>(n + 1);
+  out.j_total_a_m2       = j_sum / static_cast<double>(n + 1U);
   out.j_electron_a_m2    = jn_hat[n] * ws.scale.current_scale_a_m2;
   out.j_hole_a_m2        = jp_hat[0] * ws.scale.current_scale_a_m2;
   out.j_conservation_err = (std::abs(out.j_total_a_m2) > 1.0e-12)
                                ? ((j_max - j_min) / std::abs(out.j_total_a_m2))
                                : (j_max - j_min);
 
-  const double j_recomb  = constants::elementary_charge * r_integral;
-  if (r_integral > 0.0) {
+  // Strictly count EML recombination for charge balance gamma and emission
+  // centroid (P0-3) and compute effective recombination width & polaron
+  // density (P1-7).
+  const double j_recomb_eml = constants::elementary_charge * r_eml_int;
+  out.j_recomb_eml_a_m2     = j_recomb_eml;
+  if (r_eml_int > 0.0) {
     for (std::size_t i = 0; i < n; ++i) {
-      out.recomb_profile_norm[i] = std::max(0.0, recomb_si[i]) / r_integral;
+      const bool in_eml = has_explicit_eml ? ws.cells[i].is_emitting : true;
+      out.recomb_profile_norm[i] =
+          in_eml ? (std::max(0.0, recomb_si[i]) / r_eml_int) : 0.0;
     }
-    out.recomb_center_nm = (r_z_moment / r_integral) / constants::nm_to_m;
+    out.recomb_center_nm = (r_eml_z_mom / r_eml_int) / constants::nm_to_m;
+    out.eml_recomb_width_m =
+        (r_eml_sq_int > 0.0)
+            ? std::clamp((r_eml_int * r_eml_int) / r_eml_sq_int,
+                         0.5 * constants::nm_to_m,
+                         std::max(eml_thick_sum, 1.0 * constants::nm_to_m))
+            : std::max(eml_thick_sum, 1.0 * constants::nm_to_m);
+    out.eml_polaron_density_m3 = r_eml_pol_mom / r_eml_int;
+  } else {
+    out.eml_recomb_width_m = std::max(eml_thick_sum, 1.0 * constants::nm_to_m);
   }
+
   out.charge_balance_gamma =
       (std::abs(out.j_total_a_m2) > 1.0e-12)
-          ? std::clamp(j_recomb / std::abs(out.j_total_a_m2), 0.0, 1.0)
+          ? std::clamp(j_recomb_eml / std::abs(out.j_total_a_m2), 0.0, 1.0)
           : 0.0;
 
   return out;
+}
+
+double find_eml_photon_energy_ev(const device_stack &stack) noexcept {
+  double lam_nm = 520.0;
+  for (const auto &l : stack.layers) {
+    if (l.is_emitting && l.material.lambda_em_nm > 200.0) {
+      lam_nm = l.material.lambda_em_nm;
+      break;
+    }
+  }
+  return 1239.841984 / std::clamp(lam_nm, 300.0, 1200.0);
 }
 
 } // namespace
@@ -293,17 +421,21 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
   utils::scoped_timer timer;
   dd_result result{};
 
-  if (stack.layers.empty() || stack.temperature_k <= 0.0) {
+  if (stack.layers.empty() || !std::isfinite(stack.temperature_k) ||
+      stack.temperature_k <= 0.0 || !std::isfinite(cfg.v_start_v) ||
+      !std::isfinite(cfg.v_end_v) || !std::isfinite(cfg.v_step_v) ||
+      cfg.v_step_v <= 0.0 || !std::isfinite(cfg.min_v_step_v) ||
+      cfg.min_v_step_v <= 0.0) {
     result.status  = solver_status::invalid_input;
-    result.message = "Invalid device stack or temperature";
+    result.message = "Invalid device stack, temperature, or voltage sweep config";
     return result;
   }
 
   auto ws = assembly::dd_assembler::create_workspace(stack, cfg);
   result.built_in_voltage_v = ws.v_bi_v;
 
-  int eq_iters              = 0;
-  double eq_res             = 0.0;
+  int eq_iters  = 0;
+  double eq_res = 0.0;
   solver_status eq_st =
       solve_equilibrium_inplace(ws, stack, cfg, eq_iters, eq_res);
   result.equilibrium_state =
@@ -314,110 +446,165 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
     return result;
   }
 
-  auto append_point = [&](const dd_state_1d &st) {
+  const std::vector<linalg::vec3> eq_state_vec = ws.state;
+  const double e_ph_ev = find_eml_photon_energy_ev(stack);
+  const double v_lo    = std::min(cfg.v_start_v, cfg.v_end_v);
+  const double v_hi    = std::max(cfg.v_start_v, cfg.v_end_v);
+  const double s_max   = carrier_s_max(cfg.stats_mode);
+
+  auto make_iv_point = [&](const dd_state_1d &st) -> dd_iv_point {
     dd_iv_point pt{};
-    pt.voltage_v      = st.voltage_v;
-    pt.j_total_a_m2   = st.j_total_a_m2;
-    pt.j_total_ma_cm2 = st.j_total_a_m2 * constants::a_m2_to_ma_cm2;
-    pt.j_recomb_a_m2  = std::abs(st.j_total_a_m2) * st.charge_balance_gamma;
-    pt.charge_balance_gamma = st.charge_balance_gamma;
-    pt.recomb_center_nm     = st.recomb_center_nm;
-    const double power_rad =
-        pt.j_recomb_a_m2 * std::max(1.5, st.voltage_v) * 0.20;
+    pt.voltage_v              = st.voltage_v;
+    pt.j_total_a_m2           = st.j_total_a_m2;
+    pt.j_total_ma_cm2         = st.j_total_a_m2 * constants::a_m2_to_ma_cm2;
+    pt.j_recomb_a_m2          = st.j_recomb_eml_a_m2;
+    pt.charge_balance_gamma   = st.charge_balance_gamma;
+    pt.recomb_center_nm       = st.recomb_center_nm;
+    pt.eml_recomb_width_m     = st.eml_recomb_width_m;
+    pt.eml_polaron_density_m3 = st.eml_polaron_density_m3;
+    // Standalone electrical estimate uses physical photon energy hc/(q*lambda)
+    // (NOT applied voltage V!). Overwritten by coupled TMM+Exciton luminance in
+    // oled_simulator::run_full_simulation.
+    constexpr double k_est_eqe_opt = 0.20;
+    const double rad_power_w_m2    = pt.j_recomb_a_m2 * e_ph_ev * k_est_eqe_opt;
     pt.luminance_cd_m2 =
-        (power_rad * cfg.luminous_efficacy_lm_w) / constants::pi;
+        (rad_power_w_m2 * cfg.luminous_efficacy_lm_w) / constants::pi;
+    pt.current_efficiency_cd_a =
+        (std::abs(pt.j_total_a_m2) > 1.0e-12)
+            ? (pt.luminance_cd_m2 / std::abs(pt.j_total_a_m2))
+            : 0.0;
     pt.newton_iters = st.newton_iters;
     pt.residual     = st.final_residual;
-    result.iv_curve.push_back(pt);
+    return pt;
   };
 
-  if (cfg.v_start_v <= 1.0e-9) {
-    append_point(result.equilibrium_state);
+  // Bidirectional voltage continuation starting from V = 0 V.
+  auto march_branch = [&](double v_target, std::vector<dd_iv_point> &branch_pts,
+                          dd_state_1d &end_state) -> solver_status {
+    ws.state     = eq_state_vec;
+    double v_cur = 0.0;
+    double dv    = std::max(cfg.v_step_v, cfg.min_v_step_v);
+    const double dir = (v_target >= 0.0) ? 1.0 : -1.0;
+
+    std::vector<linalg::vec3> prev_state = eq_state_vec;
+    double prev_v                        = 0.0;
+    bool has_prev2                       = false;
+    std::vector<linalg::vec3> prev2_state;
+    double prev2_v = 0.0;
+
+    while (dir * (v_target - v_cur) > 1.0e-9) {
+      if (cfg.cancel_flag != nullptr &&
+          cfg.cancel_flag->load(std::memory_order_relaxed)) {
+        return solver_status::cancelled;
+      }
+
+      double v_next = v_cur + dir * dv;
+      if (dir * (v_next - v_target) > 0.0) {
+        v_next = v_target;
+      }
+
+      if (has_prev2 && std::abs(prev_v - prev2_v) > 1.0e-9) {
+        const double safe_r =
+            std::clamp((v_next - prev_v) / (prev_v - prev2_v), 0.0, 1.5);
+        for (std::size_t i = 0; i < ws.state.size(); ++i) {
+          ws.state[i](0) = prev_state[i](0) +
+                           safe_r * (prev_state[i](0) - prev2_state[i](0));
+          ws.state[i](1) =
+              cfg.enable_bipolar
+                  ? std::clamp(prev_state[i](1) +
+                                   safe_r *
+                                       (prev_state[i](1) - prev2_state[i](1)),
+                               constants::log_theta_min, s_max)
+                  : constants::log_theta_min;
+          ws.state[i](2) = std::clamp(
+              prev_state[i](2) +
+                  safe_r * (prev_state[i](2) - prev2_state[i](2)),
+              constants::log_theta_min, s_max);
+        }
+      } else {
+        // First step: overlay linear electrostatic potential ramp to prevent
+        // artificial contact field spike (P2-1).
+        ws.state             = prev_state;
+        const double dpsi_vt = (v_next - prev_v) / ws.scale.voltage_scale_v;
+        for (std::size_t i = 0; i < ws.state.size(); ++i) {
+          const double frac = ws.grid.z_m[i] / ws.grid.total_length_m;
+          ws.state[i](0) += dpsi_vt * (1.0 - frac);
+        }
+      }
+
+      int iters  = 0;
+      double res = 0.0;
+      solver_status st =
+          solve_bias_point_inplace(ws, stack, cfg, v_next, iters, res);
+
+      if (st == solver_status::converged) {
+        prev2_state = prev_state;
+        prev2_v     = prev_v;
+        has_prev2   = true;
+        prev_state  = ws.state;
+        prev_v      = v_next;
+        v_cur       = v_next;
+
+        dd_state_1d pt_state =
+            export_state(ws, stack, cfg, v_cur, iters, res, st);
+        if (v_cur >= v_lo - 1.0e-9 && v_cur <= v_hi + 1.0e-9) {
+          branch_pts.push_back(make_iv_point(pt_state));
+        }
+        end_state = std::move(pt_state);
+
+        if (iters <= 8 && dv < cfg.v_step_v) {
+          dv = std::min(cfg.v_step_v, dv * 1.5);
+        }
+      } else if (st == solver_status::cancelled) {
+        return solver_status::cancelled;
+      } else {
+        ws.state = prev_state;
+        dv *= 0.5;
+        has_prev2 = false;
+        if (dv < cfg.min_v_step_v) {
+          result.message = "Voltage continuation failed to converge at V=" +
+                           std::to_string(v_next);
+          return st;
+        }
+      }
+    }
+    return solver_status::converged;
+  };
+
+  std::vector<dd_iv_point> neg_pts;
+  std::vector<dd_iv_point> pos_pts;
+  dd_state_1d neg_end = result.equilibrium_state;
+  dd_state_1d pos_end = result.equilibrium_state;
+
+  if (v_lo < -1.0e-9) {
+    const solver_status st_neg = march_branch(v_lo, neg_pts, neg_end);
+    if (st_neg != solver_status::converged) {
+      result.status = st_neg;
+    }
+  }
+  if (result.status == solver_status::converged && v_hi > 1.0e-9) {
+    const solver_status st_pos = march_branch(v_hi, pos_pts, pos_end);
+    if (st_pos != solver_status::converged) {
+      result.status = st_pos;
+    }
   }
 
-  double v_curr         = 0.0;
-  double dv             = std::max(cfg.v_step_v, cfg.min_v_step_v);
-  const double v_target = cfg.v_end_v;
-  const double dir      = (v_target >= 0.0) ? 1.0 : -1.0;
-  std::vector<linalg::vec3> prev_state = ws.state;
-  double prev_v                        = 0.0;
-  bool has_prev2                       = false;
-  std::vector<linalg::vec3> prev2_state;
-  double prev2_v = 0.0;
-
-  while (dir * (v_target - v_curr) > 1.0e-9) {
-    if (cfg.cancel_flag != nullptr &&
-        cfg.cancel_flag->load(std::memory_order_relaxed)) {
-      result.status  = solver_status::cancelled;
-      result.message = "Simulation cancelled by user";
-      break;
-    }
-
-    double v_next = v_curr + dir * dv;
-    if (dir * (v_next - v_target) > 0.0) {
-      v_next = v_target;
-    }
-
-    if (has_prev2 && std::abs(prev_v - prev2_v) > 1.0e-9) {
-      const double safe_r =
-          std::clamp((v_next - prev_v) / (prev_v - prev2_v), 0.0, 1.5);
-      const double s_max =
-          (cfg.stats_mode == statistics_model::boltzmann) ? 6.0 : -1.0e-8;
-      for (std::size_t i = 0; i < ws.state.size(); ++i) {
-        ws.state[i](0) =
-            prev_state[i](0) + safe_r * (prev_state[i](0) - prev2_state[i](0));
-        ws.state[i](1) = std::clamp(
-            prev_state[i](1) + safe_r * (prev_state[i](1) - prev2_state[i](1)),
-            constants::log_theta_min, s_max);
-        ws.state[i](2) = std::clamp(
-            prev_state[i](2) + safe_r * (prev_state[i](2) - prev2_state[i](2)),
-            constants::log_theta_min, s_max);
-      }
-    } else {
-      ws.state = prev_state;
-    }
-
-    int iters  = 0;
-    double res = 0.0;
-    solver_status st =
-        solve_bias_point_inplace(ws, stack, cfg, v_next, iters, res);
-
-    if (st == solver_status::converged) {
-      prev2_state = prev_state;
-      prev2_v     = prev_v;
-      has_prev2   = true;
-      prev_state  = ws.state;
-      prev_v      = v_next;
-      v_curr      = v_next;
-
-      dd_state_1d pt_state =
-          export_state(ws, stack, cfg, v_curr, iters, res, st);
-      if (dir * (v_curr - cfg.v_start_v) >= -1.0e-9) {
-        append_point(pt_state);
-      }
-      result.final_state = std::move(pt_state);
-
-      if (iters <= 8 && dv < cfg.v_step_v) {
-        dv = std::min(cfg.v_step_v, dv * 1.5);
-      }
-    } else if (st == solver_status::cancelled) {
-      result.status  = solver_status::cancelled;
-      result.message = "Simulation cancelled";
-      break;
-    } else {
-      ws.state = prev_state;
-      dv *= 0.5;
-      has_prev2 = false;
-      if (dv < cfg.min_v_step_v) {
-        result.status  = st;
-        result.message = "Voltage continuation failed to converge at V=" +
-                         std::to_string(v_next);
-        break;
-      }
-    }
+  // Merge in ascending voltage order: [neg reversed] + [0 V if in range] + [pos].
+  for (auto it = neg_pts.rbegin(); it != neg_pts.rend(); ++it) {
+    result.iv_curve.push_back(*it);
+  }
+  if (v_lo <= 1.0e-9 && v_hi >= -1.0e-9) {
+    result.iv_curve.push_back(make_iv_point(result.equilibrium_state));
+  }
+  for (const auto &pt : pos_pts) {
+    result.iv_curve.push_back(pt);
   }
 
-  std::vector<double> v_arr, lum_arr;
+  result.final_state = (cfg.v_end_v >= 0.0) ? std::move(pos_end)
+                                            : std::move(neg_end);
+
+  std::vector<double> v_arr;
+  std::vector<double> lum_arr;
   v_arr.reserve(result.iv_curve.size());
   lum_arr.reserve(result.iv_curve.size());
   for (const auto &pt : result.iv_curve) {
@@ -438,16 +625,15 @@ std::vector<dd_result>
 drift_diffusion_solver::solve_batch(const std::vector<device_stack> &stacks,
                                     const dd_config &cfg) const {
   std::vector<dd_result> results(stacks.size());
-#ifdef OLED_SIM_HAS_TBB
-  tbb::parallel_for(std::size_t{0}, stacks.size(), [&](std::size_t i) {
-    results[i] = solve_jv_curve(stacks[i], cfg);
+  auto &sched = base::task_scheduler::instance();
+  sched.parallel_for(0, stacks.size(), [&](std::size_t i) {
+    try {
+      results[i] = solve_jv_curve(stacks[i], cfg);
+    } catch (const std::exception &exc) {
+      results[i].status  = solver_status::invalid_input;
+      results[i].message = std::string("Exception in DD solve: ") + exc.what();
+    }
   });
-#else
-#pragma omp parallel for schedule(dynamic)
-  for (std::size_t i = 0; i < stacks.size(); ++i) {
-    results[i] = solve_jv_curve(stacks[i], cfg);
-  }
-#endif
   return results;
 }
 

@@ -1,29 +1,41 @@
 #pragma once
 
+#include <Eigen/Dense>
 #include <cstddef>
 #include <vector>
 
-#ifdef OLED_SIM_HAS_EIGEN
-#include <Eigen/Dense>
-#endif
+#include "linalg/solvers.hpp"
+
+extern "C" {
+// Legacy AoS wrapper forwarding to SoA CUDA batched 3x3 Block-Thomas kernel.
+int oled_sim_cuda_batch_block_thomas(int batch_size, int n_cells,
+                                     const double *lower_3x3,
+                                     const double *diag_3x3,
+                                     const double *upper_3x3,
+                                     const double *rhs_3, double *sol_3);
+
+// Coalesced Structure-of-Arrays (SoA) CUDA batched 3x3 Block-Thomas kernel:
+//   lower/diag/upper layout: [cell][9][batch]
+//   rhs/sol layout:          [cell][3][batch]
+//   status_out (optional):   [batch] (0 = OK, non-zero = singular/diverged)
+int oled_sim_cuda_batch_block_thomas_soa(int batch_size, int n_cells,
+                                         const double *lower_soa,
+                                         const double *diag_soa,
+                                         const double *upper_soa,
+                                         const double *rhs_soa,
+                                         double *sol_soa, int *status_out);
+}
 
 namespace sim::linalg {
 
-#ifdef OLED_SIM_HAS_EIGEN
-using mat3 = Eigen::Matrix3d;
 using vec3 = Eigen::Vector3d;
-#else
-#error "Eigen3 is required for sim::linalg solvers"
-#endif
+using mat3 = Eigen::Matrix3d;
 
-// Zero-allocation O(N) scalar tridiagonal Thomas solver (used for equilibrium
-// Poisson).
+// Exact O(N) scalar tridiagonal Thomas algorithm (equilibrium Poisson solver).
 class scalar_tridiagonal_solver {
 public:
   void resize(std::size_t n);
   void clear() noexcept;
-
-  [[nodiscard]] std::size_t size() const noexcept { return size_; }
 
   double &lower(std::size_t i) noexcept { return lower_[i]; }
   double &diag(std::size_t i) noexcept { return diag_[i]; }
@@ -42,31 +54,57 @@ private:
   std::vector<double> d_prime_;
 };
 
-// Zero-allocation O(N) 3x3 Block-Thomas solver for coupled 1D Poisson +
-// Electron + Hole drift-diffusion Jacobian systems:
-//   lower[i] * x[i-1] + diag[i] * x[i] + upper[i] * x[i+1] = rhs[i]
+// Exact O(N) 3x3 Block-Thomas direct solver with non-destructive row
+// equilibration, FullPivLU pivot-ratio checking, and automatic fallback to
+// bandwidth-5 partial-pivoting LU (banded_lu_solver) on severe ill-conditioning.
 class block_tridiagonal_solver {
 public:
   void resize(std::size_t num_blocks);
   void clear_matrices() noexcept;
-
-  [[nodiscard]] std::size_t size() const noexcept { return size_; }
 
   mat3 &lower(std::size_t i) noexcept { return lower_[i]; }
   mat3 &diag(std::size_t i) noexcept { return diag_[i]; }
   mat3 &upper(std::size_t i) noexcept { return upper_[i]; }
   vec3 &rhs(std::size_t i) noexcept { return rhs_[i]; }
 
+  [[nodiscard]] const mat3 &lower(std::size_t i) const noexcept {
+    return lower_[i];
+  }
+  [[nodiscard]] const mat3 &diag(std::size_t i) const noexcept {
+    return diag_[i];
+  }
+  [[nodiscard]] const mat3 &upper(std::size_t i) const noexcept {
+    return upper_[i];
+  }
+  [[nodiscard]] const vec3 &rhs(std::size_t i) const noexcept {
+    return rhs_[i];
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] bool last_used_banded_fallback() const noexcept {
+    return used_banded_fallback_;
+  }
+
   [[nodiscard]] bool solve(std::vector<vec3> &x);
 
 private:
-  std::size_t size_ = 0;
+  [[nodiscard]] bool solve_banded_fallback(std::vector<vec3> &x);
+
+  std::size_t size_          = 0;
+  bool used_banded_fallback_ = false;
   std::vector<mat3> lower_;
   std::vector<mat3> diag_;
   std::vector<mat3> upper_;
   std::vector<vec3> rhs_;
+
+  // Non-destructive equilibrated workspace.
+  std::vector<mat3> eq_lower_;
+  std::vector<mat3> eq_diag_;
+  std::vector<mat3> eq_upper_;
+  std::vector<vec3> eq_rhs_;
   std::vector<mat3> c_prime_;
   std::vector<vec3> d_prime_;
+  banded_lu_solver banded_fallback_;
 };
 
 } // namespace sim::linalg

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sim {
@@ -18,6 +19,12 @@ enum class layer_role : std::uint8_t {
   eil     = 7,
   cathode = 8,
   unknown = 9
+};
+
+enum class emitter_type : std::uint8_t {
+  fluorescence    = 0,
+  tadf            = 1,
+  phosphorescence = 2
 };
 
 enum class mobility_model : std::uint8_t {
@@ -45,11 +52,13 @@ enum class solver_status : std::uint8_t {
 
 struct material_params {
   std::string name;
-  layer_role role = layer_role::unknown;
+  layer_role role          = layer_role::unknown;
+  emitter_type emitter_kind = emitter_type::tadf;
 
   // Electronic levels relative to vacuum [eV] (negative values, e.g. -5.6 eV).
-  double homo_ev = -5.60;
-  double lumo_ev = -2.40;
+  double homo_ev          = -5.60;
+  double lumo_ev          = -2.40;
+  double work_function_ev = 0.0; // Non-zero for electrodes / HIL / EIL modifiers
 
   // Zero-field mobilities in SI [m^2 / (V*s)] (1 cm^2/Vs = 1e-4 m^2/Vs).
   double mu_h_m2_vs = 1.0e-8;
@@ -61,9 +70,10 @@ struct material_params {
 
   // Disordered organic DOS & dielectric properties.
   double relative_permittivity = 3.2;
-  double dos_sites_m3  = 1.0e27; // Effective molecular site density N0 [m^-3]
-  double dos_sigma_ev  = 0.08;   // Gaussian DOS width sigma [eV]
-  double doping_net_m3 = 0.0;    // N_D^+ - N_A^- [m^-3]
+  double dos_sites_m3          = 1.0e27; // Effective molecular site density N0 [m^-3]
+  double dos_sigma_ev          = 0.08;   // Gaussian DOS width sigma [eV]
+  double doping_net_m3         = 0.0;    // N_D^+ - N_A^- [m^-3]
+  double doping_wt_percent     = 0.0;    // Dopant mass fraction metadata [wt%]
 
   // Reduced Langevin recombination prefactor eta_pre in [1e-4, 1.0].
   double langevin_prefactor = 1.0;
@@ -89,7 +99,8 @@ struct layer_spec {
   layer_role role     = layer_role::unknown;
   double thickness_nm = 20.0;
   material_params material;
-  bool is_emitting = false;
+  bool is_emitting  = false;
+  bool optical_only = false; // Included in optical TMM, folded electrically in DD
 };
 
 struct device_stack {
@@ -104,8 +115,7 @@ struct device_stack {
   double cathode_n            = 0.85;
   double cathode_k            = 6.20;
   double cathode_thickness_nm = 120.0;
-  std::vector<layer_spec>
-      layers; // Active semiconductor layers (anode -> cathode)
+  std::vector<layer_spec> layers; // Layers ordered anode -> cathode
 };
 
 struct dd_config {
@@ -115,6 +125,7 @@ struct dd_config {
   bool enable_bipolar            = true;
   bool enable_recomb             = true;
   bool enable_schottky_lowering  = true;
+  bool use_analytic_jacobian     = true;
   double min_mesh_step_nm        = 0.35;
   double max_mesh_step_nm        = 2.0;
   double max_grading_ratio       = 1.35; // Selberherr FVM stability guard
@@ -128,7 +139,7 @@ struct dd_config {
   double v_end_v                 = 6.0;
   double v_step_v                = 0.2;
   double min_v_step_v            = 0.01;
-  double luminous_efficacy_lm_w  = 500.0; // For J-V-L luminance estimate
+  double luminous_efficacy_lm_w  = 500.0; // Fallback LER when DD runs standalone
   double von_luminance_cd_m2     = 1.0;   // Turn-on criterion [cd/m^2]
   std::atomic<bool> *cancel_flag = nullptr;
 };
@@ -137,7 +148,7 @@ struct dd_state_1d {
   double voltage_v = 0.0;
   std::vector<double> z_nm;                // Cell center positions [nm]
   std::vector<double> dz_nm;               // Cell widths [nm]
-  std::vector<int> layer_indices;          // Owning layer per cell
+  std::vector<int> layer_indices;          // Owning active-stack layer per cell
   std::vector<double> potential_v;         // Electrostatic potential psi [V]
   std::vector<double> electric_field_v_m;  // E = -d(psi)/dz [V/m]
   std::vector<double> electron_density_m3; // n [m^-3]
@@ -146,27 +157,33 @@ struct dd_state_1d {
   std::vector<double> recomb_profile_norm; // Normalized p_rec(z) [1/m]
   std::vector<double> homo_band_ev;        // E_HOMO - q*psi [eV]
   std::vector<double> lumo_band_ev;        // E_LUMO - q*psi [eV]
-  double j_total_a_m2         = 0.0;
-  double j_electron_a_m2      = 0.0;
-  double j_hole_a_m2          = 0.0;
-  double j_conservation_err   = 0.0;
-  double charge_balance_gamma = 0.0;
-  double recomb_center_nm     = 0.0;
-  int newton_iters            = 0;
-  double final_residual       = 0.0;
-  solver_status status        = solver_status::converged;
+  double j_total_a_m2          = 0.0;
+  double j_electron_a_m2       = 0.0;
+  double j_hole_a_m2           = 0.0;
+  double j_recomb_eml_a_m2     = 0.0; // Recombination strictly inside EML
+  double j_conservation_err    = 0.0;
+  double charge_balance_gamma  = 0.0; // EML-only charge balance factor
+  double recomb_center_nm      = 0.0;
+  double eml_recomb_width_m    = 0.0; // Effective EML recombination width w_eff [m]
+  double eml_polaron_density_m3 = 0.0; // Recombination-weighted (n+p) in EML [m^-3]
+  int newton_iters             = 0;
+  double final_residual        = 0.0;
+  solver_status status         = solver_status::converged;
 };
 
 struct dd_iv_point {
-  double voltage_v            = 0.0;
-  double j_total_a_m2         = 0.0;
-  double j_total_ma_cm2       = 0.0;
-  double j_recomb_a_m2        = 0.0;
-  double charge_balance_gamma = 0.0;
-  double recomb_center_nm     = 0.0;
-  double luminance_cd_m2      = 0.0;
-  int newton_iters            = 0;
-  double residual             = 0.0;
+  double voltage_v               = 0.0;
+  double j_total_a_m2            = 0.0;
+  double j_total_ma_cm2          = 0.0;
+  double j_recomb_a_m2           = 0.0;
+  double charge_balance_gamma    = 0.0;
+  double recomb_center_nm        = 0.0;
+  double eml_recomb_width_m      = 0.0;
+  double eml_polaron_density_m3  = 0.0;
+  double luminance_cd_m2         = 0.0;
+  double current_efficiency_cd_a = 0.0;
+  int newton_iters               = 0;
+  double residual                = 0.0;
 };
 
 struct dd_result {
@@ -187,8 +204,9 @@ struct tmm_config {
   int num_u_air         = 48;
   int num_u_substrate   = 32;
   int num_u_waveguide   = 40;
-  int num_u_spp         = 32;
-  double u_max          = 2.6;
+  int num_u_spp         = 48;
+  double u_max          = 3.0;
+  int max_dipole_z_pts  = 7; // Multi-z dipole integration points inside EML
   bool use_gpu_if_avail = false;
 };
 
@@ -207,26 +225,35 @@ struct tmm_result {
   double substrate_fraction     = 0.0;
   double waveguide_fraction     = 0.0;
   double spp_fraction           = 0.0;
+  double absorption_fraction    = 0.0;
+  double luminous_efficacy_lm_w = 0.0; // Exact LER from EL power spectrum & V(lambda)
+  double mean_photon_energy_ev  = 2.38;
   double cie_x                  = 0.0;
   double cie_y                  = 0.0;
   double elapsed_ms             = 0.0;
 };
 
 struct exciton_params {
-  double kr_s_inv_s  = 1.0e7; // Singlet radiative rate k_r^S [s^-1]
-  double knr_s_inv_s = 2.0e6; // Singlet non-radiative rate k_nr^S [s^-1]
-  double k_isc_inv_s = 5.0e7; // Intersystem crossing rate k_ISC [s^-1]
-  double kr_t_inv_s  = 1.0e3; // Triplet radiative rate (phosphorescence) [s^-1]
-  double knr_t_inv_s = 1.0e4; // Triplet non-radiative rate [s^-1]
-  double k_tta_m3_s  = 1.0e-18;  // Triplet-triplet annihilation [m^3/s]
-  double k_tpa_m3_s  = 5.0e-19;  // Triplet-polaron annihilation [m^3/s]
-  double delta_est_ev    = 0.05; // S1 - T1 gap [eV]
-  double temperature_k   = 300.0;
-  bool is_phosphorescent = false;
+  emitter_type emitter_kind  = emitter_type::tadf;
+  double kr_s_inv_s          = 1.0e7;   // Free-space singlet radiative rate [s^-1]
+  double knr_s_inv_s         = 2.0e6;   // Singlet non-radiative rate [s^-1]
+  double k_isc_inv_s         = 5.0e7;   // Intersystem crossing rate [s^-1]
+  double kr_t_inv_s          = 5.0e5;   // Free-space triplet radiative rate (PhOLED) [s^-1]
+  double knr_t_inv_s         = 1.0e4;   // Triplet non-radiative rate [s^-1]
+  double k_tta_m3_s          = 1.0e-18; // Triplet-triplet annihilation [m^3/s]
+  double k_tpa_m3_s          = 5.0e-19; // Triplet-polaron annihilation [m^3/s]
+  double k_sta_m3_s          = 1.0e-18; // Singlet-triplet annihilation [m^3/s]
+  double k_spa_m3_s          = 2.0e-19; // Singlet-polaron annihilation [m^3/s]
+  double tta_singlet_fraction = 0.25;   // alpha_S in [0, 0.5]: T+T -> S1 upconversion
+  double delta_est_ev        = 0.05;    // S1 - T1 gap [eV]
+  double temperature_k       = 300.0;
+  bool is_phosphorescent     = false;   // Legacy alias for emitter_kind::phosphorescence
+  bool anchor_rates_to_plqy  = true;    // Anchor free-space knr to EML material PLQY
 };
 
 struct exciton_point {
   double j_ma_cm2            = 0.0;
+  double luminance_cd_m2     = 0.0;
   double singlet_density_m3  = 0.0;
   double triplet_density_m3  = 0.0;
   double exciton_utilization = 0.0;
@@ -269,14 +296,15 @@ struct experimental_target {
   double eqe_max_weight   = 2.0;
   double eqe_1000_weight  = 1.5;
   double cie_weight       = 0.5;
-  std::vector<std::pair<double, double>>
-      jv_exp_v_ma_cm2; // Optional (V, J) pairs
+  std::vector<std::pair<double, double>> jv_exp_v_ma_cm2; // Optional (V, J) pairs
 };
 
 struct inversion_config {
-  int max_evaluations = 80;
-  int num_restarts    = 3;
-  double loss_tol     = 1.0e-4;
+  int max_evaluations    = 120;
+  int num_restarts       = 4;
+  double loss_tol        = 1.0e-4;
+  double simplex_tol     = 1.0e-3; // Early stop on logit-space simplex diameter
+  double map_prior_reg   = 1.0e-3; // Weak Gaussian MAP regularization weight
   // Physical box bounds for inverted EML/device parameters.
   double log10_mu_h_min = -11.0; // m^2/(V*s) -> 1e-7 cm^2/Vs
   double log10_mu_h_max = -6.0;  // m^2/(V*s) -> 1e-2 cm^2/Vs

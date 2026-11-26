@@ -22,11 +22,17 @@ set(OLED_SIM_CUDA_ARCHS      "native"  CACHE STRING "Target CUDA GPU architectur
 
 function(oled_sim_apply_compile_settings target_name)
     if(MSVC)
-        target_compile_options(${target_name} PRIVATE /W4 /permissive- /utf-8)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>
+        )
         if(CMAKE_BUILD_TYPE STREQUAL "Release")
-            target_compile_options(${target_name} PRIVATE /O2 /Oi /Ot)
+            target_compile_options(${target_name} PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:/O2 /Oi /Ot>
+            )
             if(ENABLE_NATIVE_OPTIMIZATION)
-                target_compile_options(${target_name} PRIVATE /arch:AVX2)
+                target_compile_options(${target_name} PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>
+                )
             endif()
         endif()
     else()
@@ -54,6 +60,15 @@ function(oled_sim_apply_compile_settings target_name)
             )
             target_link_options(${target_name} PUBLIC -fsanitize=address)
         endif()
+    endif()
+
+    if(BUILD_OLED_SIM_CUDA)
+        # nvcc options (preserve strict IEEE-754 FP64 precision; do not enable --use_fast_math)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+            $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:-lineinfo>
+            $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G;-g;-O0>
+        )
     endif()
 endfunction()
 
@@ -121,15 +136,50 @@ if(BUILD_OLED_SIM_PYTHON)
     endif()
 endif()
 
-# 6. Optional CUDA GPU backend (4-region TMM + Batched 3x3 Block-Thomas)
+# 6. Optional CUDA GPU backend compiled strictly with NVIDIA nvcc
 set(OLED_SIM_EXTRA_SOURCES "")
 if(BUILD_OLED_SIM_CUDA)
+    if(NOT CMAKE_CUDA_COMPILER OR NOT CMAKE_CUDA_COMPILER MATCHES "nvcc(\\.exe)?$")
+        find_program(OLED_SIM_NVCC_EXECUTABLE
+            NAMES nvcc
+            HINTS
+                ENV CUDA_PATH
+                ENV CUDA_HOME
+                ENV CUDAToolkit_ROOT
+                /usr/local/cuda
+                /opt/cuda
+            PATH_SUFFIXES bin
+        )
+        if(NOT OLED_SIM_NVCC_EXECUTABLE)
+            message(FATAL_ERROR
+                "BUILD_OLED_SIM_CUDA is ON, but NVIDIA nvcc was not found. "
+                "Install CUDA Toolkit, set CUDA_HOME, or pass -DCMAKE_CUDA_COMPILER=/path/to/nvcc."
+            )
+        endif()
+        set(CMAKE_CUDA_COMPILER "${OLED_SIM_NVCC_EXECUTABLE}"
+            CACHE FILEPATH "NVIDIA CUDA compiler (nvcc)" FORCE)
+    endif()
+
     set(CMAKE_CUDA_ARCHITECTURES "${OLED_SIM_CUDA_ARCHS}")
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
     enable_language(CUDA)
+
+    if(NOT CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+        message(FATAL_ERROR
+            "CUDA backend requires NVIDIA nvcc, but detected compiler '${CMAKE_CUDA_COMPILER_ID}' "
+            "at '${CMAKE_CUDA_COMPILER}'."
+        )
+    endif()
+
+    find_package(CUDAToolkit REQUIRED)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    set(CMAKE_CUDA_EXTENSIONS OFF)
     list(APPEND OLED_SIM_EXTRA_SOURCES cuda/tmmcudakernel.cu)
-    message(STATUS "CUDA GPU backend enabled (architectures: ${CMAKE_CUDA_ARCHITECTURES})")
+    message(STATUS
+        "CUDA GPU backend enabled via nvcc: ${CMAKE_CUDA_COMPILER} "
+        "(v${CMAKE_CUDA_COMPILER_VERSION}, architectures: ${CMAKE_CUDA_ARCHITECTURES})"
+    )
 endif()
 
 # Static library target producing liboledsim.a
@@ -170,7 +220,15 @@ target_compile_definitions(oledsim PUBLIC
 )
 
 if(BUILD_OLED_SIM_CUDA)
+    set_target_properties(oledsim PROPERTIES
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_EXTENSIONS OFF
+        CUDA_SEPARABLE_COMPILATION OFF
+        CUDA_RUNTIME_LIBRARY Shared
+    )
     target_compile_definitions(oledsim PUBLIC OLED_SIM_HAS_CUDA=1)
+    target_link_libraries(oledsim PUBLIC CUDA::cudart)
 endif()
 
 if(TARGET nlohmann_json::nlohmann_json)
