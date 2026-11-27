@@ -27,8 +27,13 @@ CompileFlags:
     - -Wno-unknown-cuda-version
     - -std=c++17
     - -DOLED_SIM_HAS_CUDA=1
+    - -DCUDA_VERSION=12080
+    - -D__host__=__attribute__((host))
+    - -D__device__=__attribute__((device))
     - -D__global__=__attribute__((global))
     - -D__shared__=__attribute__((shared))
+    - -D__constant__=__attribute__((constant))
+    - -D__forceinline__=__attribute__((always_inline)) inline
     - -isystem
     - /usr/include/c++/15
     - -isystem
@@ -42,6 +47,14 @@ CompileFlags:
     - -isystem
     - /usr/include/eigen3
     - -include
+    - math.h
+    - -include
     - cuda_runtime.h
     - -include
     - device_launch_parameters.h
+    - -include
+    - __clang_cuda_libdevice_declares.h
+    - -include
+    - __clang_cuda_device_functions.h
+    - -include
+    - __clang_cuda_math.h
