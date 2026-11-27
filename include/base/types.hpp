@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,13 +19,15 @@ enum class layer_role : std::uint8_t {
   etl     = 6,
   eil     = 7,
   cathode = 8,
-  unknown = 9
+  unknown = 9,
+  host    = 10
 };
 
 enum class emitter_type : std::uint8_t {
   fluorescence    = 0,
   tadf            = 1,
-  phosphorescence = 2
+  phosphorescence = 2,
+  auto_detect     = 3
 };
 
 enum class mobility_model : std::uint8_t {
@@ -144,6 +147,16 @@ struct dd_config {
   double luminous_efficacy_lm_w = 500.0; // Fallback LER when DD runs standalone
   double von_luminance_cd_m2    = 1.0;   // Turn-on criterion [cd/m^2]
   std::atomic<bool> *cancel_flag = nullptr;
+  std::shared_ptr<std::atomic<bool>> cancel_flag_owner;
+
+  [[nodiscard]] bool is_cancelled() const noexcept {
+    if (cancel_flag != nullptr &&
+        cancel_flag->load(std::memory_order_acquire)) {
+      return true;
+    }
+    return cancel_flag_owner &&
+           cancel_flag_owner->load(std::memory_order_acquire);
+  }
 };
 
 struct dd_state_1d {
@@ -239,7 +252,9 @@ struct tmm_result {
 };
 
 struct exciton_params {
-  emitter_type emitter_kind = emitter_type::tadf;
+  // auto_detect inherits the emitting layer's material.emitter_kind; any other
+  // value explicitly overrides it (including overriding back to tadf).
+  emitter_type emitter_kind = emitter_type::auto_detect;
   double kr_s_inv_s         = 1.0e7; // Free-space singlet radiative rate [s^-1]
   double knr_s_inv_s        = 2.0e6; // Singlet non-radiative rate [s^-1]
   double k_isc_inv_s        = 5.0e7; // Intersystem crossing rate [s^-1]
@@ -271,12 +286,13 @@ struct exciton_point {
 };
 
 struct exciton_result {
-  bool success          = false;
-  double k_risc_inv_s   = 0.0;
-  double eqe_max        = 0.0;
-  double eqe_at_1000    = 0.0;
-  double j50_ma_cm2     = 0.0;
-  double lt50_index_rel = 0.0;
+  bool success            = false;
+  bool reached_1000_cd_m2 = false;
+  double k_risc_inv_s     = 0.0;
+  double eqe_max          = 0.0;
+  double eqe_at_1000      = 0.0;
+  double j50_ma_cm2       = 0.0;
+  double lt50_index_rel   = 0.0;
   std::vector<exciton_point> rolloff_curve;
 };
 

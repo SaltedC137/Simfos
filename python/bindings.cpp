@@ -39,12 +39,14 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .value("etl", sim::layer_role::etl)
       .value("eil", sim::layer_role::eil)
       .value("cathode", sim::layer_role::cathode)
-      .value("unknown", sim::layer_role::unknown);
+      .value("unknown", sim::layer_role::unknown)
+      .value("host", sim::layer_role::host);
 
   py::enum_<sim::emitter_type>(m, "emitter_type")
       .value("fluorescence", sim::emitter_type::fluorescence)
       .value("tadf", sim::emitter_type::tadf)
-      .value("phosphorescence", sim::emitter_type::phosphorescence);
+      .value("phosphorescence", sim::emitter_type::phosphorescence)
+      .value("auto_detect", sim::emitter_type::auto_detect);
 
   py::enum_<sim::mobility_model>(m, "mobility_model")
       .value("constant", sim::mobility_model::constant)
@@ -160,10 +162,13 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def_readwrite("min_v_step_v", &sim::dd_config::min_v_step_v)
       .def_readwrite("von_luminance_cd_m2",
                      &sim::dd_config::von_luminance_cd_m2)
-      .def("attach_cancel_token",
-           [](sim::dd_config &cfg, sim::base::cancel_token &tok) {
-             cfg.cancel_flag = tok.raw_flag();
-           });
+      .def(
+          "attach_cancel_token",
+          [](sim::dd_config &cfg, sim::base::cancel_token &tok) {
+            cfg.cancel_flag_owner = tok.shared_flag();
+            cfg.cancel_flag       = cfg.cancel_flag_owner.get();
+          },
+          py::keep_alive<1, 2>());
 
   py::class_<sim::tmm_config>(m, "tmm_config")
       .def(py::init<>())

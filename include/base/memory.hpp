@@ -79,6 +79,9 @@ public:
 
   // Non-blocking stream handle (returns nullptr in CPU-only builds).
   [[nodiscard]] void *default_stream() noexcept;
+  // Thread-safe reusable non-blocking stream pool for concurrent GPU calls.
+  [[nodiscard]] void *acquire_stream() noexcept;
+  void release_stream(void *stream) noexcept;
   void synchronize_stream(void *stream = nullptr) noexcept;
 
   void copy_h2d(void *dst_dev, const void *src_host, std::size_t bytes,
@@ -165,8 +168,9 @@ public:
       d_ptr_ = static_cast<t *>(mm.allocate_device(nbyt));
       flags_ = k_flag_owns_device | k_flag_d_valid;
     } else {
-      const bool pinned = (mt == memory_type::host_pinned);
-      h_ptr_            = static_cast<t *>(mm.allocate_host(nbyt, pinned));
+      const bool pinned =
+          (mt == memory_type::host_pinned) && mm.has_device_backend();
+      h_ptr_ = static_cast<t *>(mm.allocate_host(nbyt, pinned));
       flags_ =
           k_flag_owns_host | k_flag_h_valid | (pinned ? k_flag_pinned : 0U);
     }
@@ -282,19 +286,23 @@ public:
 
   void copy_from(const memory<t> &src, std::size_t count,
                  void *stream = nullptr) {
-    if (count == 0) {
-      return;
-    }
     if (count > capacity_ || count > src.capacity_) {
       throw std::out_of_range(
           "sim::base::memory::copy_from count exceeds size");
     }
-    auto &mm = memory_manager::instance();
+    if (count == 0 || &src == this) {
+      return;
+    }
+    const bool partial = (count < capacity_);
+    auto &mm           = memory_manager::instance();
     if (mm.has_device_backend() && src.is_device_valid() && d_ptr_ != nullptr) {
-      mm.copy_d2d(device_write(), src.device_read(stream), count * sizeof(t),
-                  stream);
+      const t *src_dev = src.device_read(stream);
+      t *dst_dev       = partial ? device_read_write(stream) : device_write();
+      mm.copy_d2d(dst_dev, src_dev, count * sizeof(t), stream);
     } else {
-      std::memcpy(host_write(), src.host_read(stream), count * sizeof(t));
+      const t *src_host = src.host_read(stream);
+      t *dst_host       = partial ? host_read_write(stream) : host_write();
+      std::memmove(dst_host, src_host, count * sizeof(t));
     }
   }
 

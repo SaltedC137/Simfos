@@ -8,6 +8,7 @@
 
 extern "C" {
 // Legacy AoS wrapper forwarding to SoA CUDA batched 3x3 Block-Thomas kernel.
+// Each 3x3 block uses Row-Major storage (entry (r, c) at flat index r * 3 + c).
 int oled_sim_cuda_batch_block_thomas(int batch_size, int n_cells,
                                      const double *lower_3x3,
                                      const double *diag_3x3,
@@ -15,7 +16,9 @@ int oled_sim_cuda_batch_block_thomas(int batch_size, int n_cells,
                                      const double *rhs_3, double *sol_3);
 
 // Coalesced Structure-of-Arrays (SoA) CUDA batched 3x3 Block-Thomas kernel:
-//   lower/diag/upper layout: [cell][9][batch]
+//   lower/diag/upper layout: [cell][9][batch], with each 3x3 block stored in
+//                            Row-Major order (k = r * 3 + c; note Eigen's
+//                            Matrix3d defaults to Col-Major)
 //   rhs/sol layout:          [cell][3][batch]
 //   status_out (optional):   [batch] (0 = OK, non-zero = singular/diverged)
 int oled_sim_cuda_batch_block_thomas_soa(int batch_size, int n_cells,

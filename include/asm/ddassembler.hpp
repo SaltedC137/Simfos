@@ -88,6 +88,7 @@ public:
   // currents where absolute dimensionless fluxes are O(1e-12).
   [[nodiscard]] static double
   compute_weighted_residual_norm(const dd_system_workspace &ws,
+                                 const std::vector<linalg::vec3> &state,
                                  const std::vector<linalg::vec3> &res,
                                  const dd_config &cfg) noexcept;
 };

@@ -8,6 +8,9 @@ using Catch::Approx;
 using Catch::Detail::Approx;
 #endif
 
+#include <atomic>
+#include <cmath>
+#include <thread>
 #include <vector>
 
 #include "osim.hpp"
@@ -106,6 +109,62 @@ TEST_CASE("2D CUDA Optical TMM matches CPU solver across all 5 channels and "
   REQUIRE(dev_buf.is_device_valid());
   REQUIRE(dev_buf.is_host_valid());
   REQUIRE(mm.stats().h2d_transfers >= 1U);
+
+  // Verify partial copy_from preserves untouched tail across H<->D transitions
+  // and self-copy is a safe no-op even when device-only valid.
+  sim::base::memory<double> dst(16U);
+  for (std::size_t i = 0; i < 16U; ++i) {
+    dst.host_write()[i] = 100.0 + static_cast<double>(i);
+  }
+  (void)dst.device_read(); // Populate d_ptr_ with 100..115
+  for (std::size_t i = 0; i < 16U; ++i) {
+    dst.host_write()[i] = 200.0 + static_cast<double>(i);
+  }
+  REQUIRE(dst.is_host_valid());
+  REQUIRE(!dst.is_device_valid());
+
+  sim::base::memory<double> src_dev(8U);
+  for (std::size_t i = 0; i < 8U; ++i) {
+    src_dev.host_write()[i] = -static_cast<double>(i + 1U);
+  }
+  (void)src_dev.device_read(); // Device-valid source
+
+  // Partial D2D copy must sync dst's host 200..215 to device before copying
+  // [0..3], preserving tail 204..215 instead of stale 104..115.
+  dst.copy_from(src_dev, 4U);
+  mm.synchronize_stream();
+  dst.copy_from(dst, 16U); // Self-copy on device-only buffer must preserve data
+  const double *dst_after_d2d = dst.host_read();
+  for (std::size_t i = 0; i < 4U; ++i) {
+    REQUIRE(dst_after_d2d[i] == Approx(-static_cast<double>(i + 1U)));
+  }
+  for (std::size_t i = 4U; i < 16U; ++i) {
+    REQUIRE(dst_after_d2d[i] == Approx(200.0 + static_cast<double>(i)));
+  }
+
+  // Reverse direction: dst valid ONLY on device with 300..315, host-only src.
+  sim::base::memory<double> src_full(16U);
+  for (std::size_t i = 0; i < 16U; ++i) {
+    src_full.host_write()[i] = 300.0 + static_cast<double>(i);
+  }
+  (void)src_full.device_read();
+  dst.copy_from(src_full, 16U); // dst now device-only valid (300..315)
+  mm.synchronize_stream();
+  REQUIRE(dst.is_device_valid());
+  REQUIRE(!dst.is_host_valid());
+
+  sim::base::memory<double> src_host(8U);
+  for (std::size_t i = 0; i < 8U; ++i) {
+    src_host.host_write()[i] = 50.0 + static_cast<double>(i);
+  }
+  dst.copy_from(src_host, 3U); // Partial host copy must D2H sync 303..315 first
+  const double *dst_after_h = dst.host_read();
+  for (std::size_t i = 0; i < 3U; ++i) {
+    REQUIRE(dst_after_h[i] == Approx(50.0 + static_cast<double>(i)));
+  }
+  for (std::size_t i = 3U; i < 16U; ++i) {
+    REQUIRE(dst_after_h[i] == Approx(300.0 + static_cast<double>(i)));
+  }
 }
 
 TEST_CASE("Coalesced SoA CUDA Batched 3x3 Block-Thomas matches CPU Eigen3 and "
@@ -215,4 +274,198 @@ TEST_CASE("Coalesced SoA CUDA Batched 3x3 Block-Thomas matches CPU Eigen3 and "
   REQUIRE(status[7] != 0);
   REQUIRE(status[0] == 0);
   REQUIRE(status[8] == 0);
+}
+
+TEST_CASE("CUDA Batched 3x3 Block-Thomas equilibrates 1e-40 depleted rows and "
+          "legacy AoS wrapper matches CPU Eigen3",
+          "[cuda][linalg][equilibration]") {
+  REQUIRE(sim::oled_simulator::has_cuda_backend());
+
+  constexpr int batch   = 16;
+  constexpr int n_cells = 24;
+  const std::size_t B   = static_cast<std::size_t>(batch);
+  const std::size_t N   = static_cast<std::size_t>(n_cells);
+
+  std::vector<double> lo_soa(N * 9U * B, 0.0);
+  std::vector<double> di_soa(N * 9U * B, 0.0);
+  std::vector<double> up_soa(N * 9U * B, 0.0);
+  std::vector<double> rh_soa(N * 3U * B, 0.0);
+  std::vector<double> so_soa(N * 3U * B, 0.0);
+  std::vector<int> status(B, -99);
+
+  // Legacy AoS buffers [batch][cell][9] / [batch][cell][3] (Row-Major 3x3).
+  std::vector<double> lo_aos(B * N * 9U, 0.0);
+  std::vector<double> di_aos(B * N * 9U, 0.0);
+  std::vector<double> up_aos(B * N * 9U, 0.0);
+  std::vector<double> rh_aos(B * N * 3U, 0.0);
+  std::vector<double> so_aos(B * N * 3U, 0.0);
+
+  auto set_m = [&](std::vector<double> &soa, std::vector<double> &aos, int cell,
+                   int r, int c, int b, double v) {
+    const int k = r * 3 + c;
+    soa[(static_cast<std::size_t>(cell) * 9U + static_cast<std::size_t>(k)) *
+            B +
+        static_cast<std::size_t>(b)] = v;
+    aos[(static_cast<std::size_t>(b) * N + static_cast<std::size_t>(cell)) *
+            9U +
+        static_cast<std::size_t>(k)] = v;
+  };
+  auto set_v = [&](std::vector<double> &soa, std::vector<double> &aos, int cell,
+                   int r, int b, double v) {
+    soa[(static_cast<std::size_t>(cell) * 3U + static_cast<std::size_t>(r)) *
+            B +
+        static_cast<std::size_t>(b)] = v;
+    aos[(static_cast<std::size_t>(b) * N + static_cast<std::size_t>(cell)) *
+            3U +
+        static_cast<std::size_t>(r)] = v;
+  };
+
+  for (int b = 0; b < batch; ++b) {
+    // Scale row 1 by 1e-40 (severe carrier depletion) and row 2 by 1e-35.
+    const double row_scale[3] = {1.0, 1.0e-40, 1.0e-35};
+    const double shift        = 0.05 * static_cast<double>(b);
+    for (int i = 0; i < n_cells; ++i) {
+      // Non-symmetric off-diagonal entries to explicitly verify Row-Major order
+      // vs Eigen3 Col-Major.
+      const double d_base[3][3] = {
+          {4.2 + shift, -0.3, 0.15},
+          {0.25, 5.1 + shift, -0.4},
+          {-0.1, 0.35, 3.9 + shift},
+      };
+      for (int r = 0; r < 3; ++r) {
+        const double sc = row_scale[r];
+        for (int c = 0; c < 3; ++c) {
+          set_m(di_soa, di_aos, i, r, c, b, d_base[r][c] * sc);
+          if (i > 0) {
+            const double lv = (r == c) ? -0.5 : (r == 0 && c == 1 ? 0.08 : 0.0);
+            set_m(lo_soa, lo_aos, i, r, c, b, lv * sc);
+          }
+          if (i + 1 < n_cells) {
+            const double uv = (r == c) ? -0.4 : (r == 1 && c == 2 ? -0.07 : 0.0);
+            set_m(up_soa, up_aos, i, r, c, b, uv * sc);
+          }
+        }
+        const double rv = (r == 0 ? 1.2 : (r == 1 ? -0.7 : 1.8)) + shift;
+        set_v(rh_soa, rh_aos, i, r, b, rv * sc);
+      }
+    }
+  }
+
+  // Also test near-zero (< 1e-280) decoupled row handling on sample b = 3,
+  // cell = 5, row = 1: both GPU and CPU must set diagonal = 1, rhs = 0.
+  for (int c = 0; c < 3; ++c) {
+    set_m(lo_soa, lo_aos, 5, 1, c, 3, 0.0);
+    set_m(di_soa, di_aos, 5, 1, c, 3, 0.0);
+    set_m(up_soa, up_aos, 5, 1, c, 3, 0.0);
+  }
+  set_v(rh_soa, rh_aos, 5, 1, 3, 0.0);
+
+  const int rc_soa = oled_sim_cuda_batch_block_thomas_soa(
+      batch, n_cells, lo_soa.data(), di_soa.data(), up_soa.data(),
+      rh_soa.data(), so_soa.data(), status.data());
+  REQUIRE(rc_soa == 0);
+  for (int b = 0; b < batch; ++b) {
+    REQUIRE(status[static_cast<std::size_t>(b)] == 0);
+  }
+
+  const int rc_aos = oled_sim_cuda_batch_block_thomas(
+      batch, n_cells, lo_aos.data(), di_aos.data(), up_aos.data(),
+      rh_aos.data(), so_aos.data());
+  REQUIRE(rc_aos == 0);
+
+  for (int b : {0, 3, batch - 1}) {
+    sim::linalg::block_tridiagonal_solver cpu_solver;
+    cpu_solver.resize(N);
+    cpu_solver.clear_matrices();
+    for (int i = 0; i < n_cells; ++i) {
+      for (int r = 0; r < 3; ++r) {
+        const std::size_t vo_aos =
+            (static_cast<std::size_t>(b) * N + static_cast<std::size_t>(i)) *
+                3U +
+            static_cast<std::size_t>(r);
+        cpu_solver.rhs(static_cast<std::size_t>(i))(r) = rh_aos[vo_aos];
+        for (int c = 0; c < 3; ++c) {
+          const std::size_t mo_aos =
+              (static_cast<std::size_t>(b) * N + static_cast<std::size_t>(i)) *
+                  9U +
+              static_cast<std::size_t>(r * 3 + c);
+          cpu_solver.lower(static_cast<std::size_t>(i))(r, c) = lo_aos[mo_aos];
+          cpu_solver.diag(static_cast<std::size_t>(i))(r, c)  = di_aos[mo_aos];
+          cpu_solver.upper(static_cast<std::size_t>(i))(r, c) = up_aos[mo_aos];
+        }
+      }
+    }
+    std::vector<sim::linalg::vec3> sol_cpu;
+    REQUIRE(cpu_solver.solve(sol_cpu));
+    for (int i = 0; i < n_cells; ++i) {
+      for (int r = 0; r < 3; ++r) {
+        const double v_soa =
+            so_soa[(static_cast<std::size_t>(i) * 3U +
+                    static_cast<std::size_t>(r)) *
+                       B +
+                   static_cast<std::size_t>(b)];
+        const double v_aos =
+            so_aos[(static_cast<std::size_t>(b) * N +
+                    static_cast<std::size_t>(i)) *
+                       3U +
+                   static_cast<std::size_t>(r)];
+        const double v_cpu = sol_cpu[static_cast<std::size_t>(i)](r);
+        REQUIRE(v_soa == Approx(v_cpu).margin(1e-11));
+        REQUIRE(v_aos == Approx(v_cpu).margin(1e-11));
+      }
+    }
+  }
+}
+
+TEST_CASE("4-thread concurrent CUDA GPU Optical TMM stress test matches CPU",
+          "[cuda][tmm][concurrency]") {
+  REQUIRE(sim::oled_simulator::has_cuda_backend());
+
+  constexpr int k_threads = 4;
+  constexpr int k_iters   = 6;
+
+  std::vector<sim::device_stack> stacks(k_threads);
+  std::vector<sim::tmm_result> cpu_refs(k_threads);
+  sim::optical_tmm_solver tmm;
+
+  sim::tmm_config cfg_cpu{};
+  cfg_cpu.use_gpu_if_avail = false;
+  cfg_cpu.num_wavelengths  = 41;
+  sim::tmm_config cfg_gpu  = cfg_cpu;
+  cfg_gpu.use_gpu_if_avail = true;
+
+  for (int t = 0; t < k_threads; ++t) {
+    stacks[static_cast<std::size_t>(t)] = make_green_cavity_stack();
+    stacks[static_cast<std::size_t>(t)].layers[2].thickness_nm =
+        35.0 + 10.0 * static_cast<double>(t);
+    cpu_refs[static_cast<std::size_t>(t)] =
+        tmm.solve(stacks[static_cast<std::size_t>(t)], cfg_cpu);
+    REQUIRE(cpu_refs[static_cast<std::size_t>(t)].success);
+  }
+
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    workers.emplace_back([&, t]() {
+      sim::optical_tmm_solver local_tmm;
+      const auto &st  = stacks[static_cast<std::size_t>(t)];
+      const auto &ref = cpu_refs[static_cast<std::size_t>(t)];
+      for (int it = 0; it < k_iters; ++it) {
+        const auto r = local_tmm.solve(st, cfg_gpu);
+        if (!r.success ||
+            std::abs(r.outcoupling_efficiency - ref.outcoupling_efficiency) >
+                1e-6 ||
+            std::abs(r.mean_purcell_factor - ref.mean_purcell_factor) > 1e-6 ||
+            std::abs(r.cie_x - ref.cie_x) > 1e-6 ||
+            std::abs(r.cie_y - ref.cie_y) > 1e-6) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto &w : workers) {
+    w.join();
+  }
+  REQUIRE(failures.load() == 0);
 }

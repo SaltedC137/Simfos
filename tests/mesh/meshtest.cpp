@@ -51,7 +51,7 @@ TEST_CASE(
     REQUIRE(rep.num_interfaces == 2);
     REQUIRE(rep.total_length_nm == Approx(105.0).margin(1e-6));
     REQUIRE(rep.min_dz_nm > 0.0);
-    REQUIRE(rep.max_grading_ratio <= 1.50);
+    REQUIRE(rep.max_grading_ratio <= cfg.max_grading_ratio + 1e-6);
 
     const auto [eml_begin, eml_end] = m.layer_cell_range(1);
     REQUIRE(eml_end > eml_begin);
@@ -87,7 +87,47 @@ TEST_CASE("Thick layer has no 100-cell cap jump and optical_only layers are "
   const auto rep        = m.inspect_quality();
   REQUIRE(rep.total_length_nm == Approx(600.0).margin(1e-6));
   REQUIRE(rep.num_cells > 250);
-  REQUIRE(rep.max_grading_ratio <= 1.40);
+  REQUIRE(rep.max_grading_ratio <= cfg.max_grading_ratio + 1e-6);
+}
+
+TEST_CASE("Asymmetric 3 nm / 60 nm / 10 nm multilayer mesh strictly honors "
+          "max_grading_ratio across all grading modes",
+          "[mesh][asymmetric]") {
+  sim::device_stack st{};
+  st.temperature_k = 300.0;
+  sim::layer_spec l0{};
+  l0.label        = "ThinEBL";
+  l0.thickness_nm = 3.0;
+  sim::layer_spec l1{};
+  l1.label        = "ThickEML";
+  l1.thickness_nm = 60.0;
+  l1.is_emitting  = true;
+  sim::layer_spec l2{};
+  l2.label        = "MedETL";
+  l2.thickness_nm = 10.0;
+  st.layers       = {l0, l1, l2};
+
+  for (auto mode :
+       {sim::mesh_grading_mode::uniform, sim::mesh_grading_mode::tanh_interface,
+        sim::mesh_grading_mode::geometric_interface,
+        sim::mesh_grading_mode::debye_adaptive}) {
+    for (double max_gr : {1.20, 1.35}) {
+      sim::dd_config cfg{};
+      cfg.mesh_mode         = mode;
+      cfg.max_grading_ratio = max_gr;
+
+      const auto m   = sim::mesh::build_heterojunction_mesh(st, cfg);
+      const auto rep = m.inspect_quality();
+      REQUIRE(rep.num_interfaces == 2);
+      REQUIRE(rep.total_length_nm == Approx(73.0).margin(1e-6));
+      REQUIRE(rep.min_dz_nm > 0.0);
+      REQUIRE(rep.max_grading_ratio <= cfg.max_grading_ratio + 1e-6);
+      for (std::size_t l = 0; l < 3U; ++l) {
+        const auto [b, e] = m.layer_cell_range(l);
+        REQUIRE(e - b >= static_cast<std::size_t>(cfg.min_cells_per_layer));
+      }
+    }
+  }
 }
 
 TEST_CASE("Adaptive recombination-zone refinement preserves length, zone "

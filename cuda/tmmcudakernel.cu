@@ -4,6 +4,7 @@
 
 #if defined(__clang__) && defined(__CUDA__)
 // Clang 21 IDE parsing shim for CUDA 13.2 (-nocudainc mode); invisible to nvcc.
+// NOLINTNEXTLINE(readability-identifier-naming,bugprone-reserved-identifier)
 extern "C" unsigned __cudaPushCallConfiguration(dim3, dim3, size_t = 0,
                                                 cudaStream_t = nullptr);
 #endif
@@ -539,6 +540,74 @@ __device__ bool solve_3x3_pivoted(const double a_in[9], const double rhs_m[9],
   return true;
 }
 
+// Non-destructive row equilibration matching CPU blocktridiagonal.cpp:
+// normalizes each of the 3 rows by its infinity norm across [lower, diag,
+// upper] so depleted-layer equations (~1e-40 row scale) stay O(1) for
+// solve_3x3_pivoted, while near-zero (< 1e-280) rows become identity / rhs 0.
+__device__ bool equilibrate_block_row(int cell, int n_cells, double lo[9],
+                                      double di[9], double up[9],
+                                      double rv[3]) {
+  for (int r = 0; r < 3; ++r) {
+    double row_norm = 0.0;
+    for (int c = 0; c < 3; ++c) {
+      const double vd = fabs(di[r * 3 + c]);
+      if (!isfinite(vd)) {
+        return false;
+      }
+      if (vd > row_norm) {
+        row_norm = vd;
+      }
+      if (cell > 0) {
+        const double vl = fabs(lo[r * 3 + c]);
+        if (!isfinite(vl)) {
+          return false;
+        }
+        if (vl > row_norm) {
+          row_norm = vl;
+        }
+      }
+      if (cell + 1 < n_cells) {
+        const double vu = fabs(up[r * 3 + c]);
+        if (!isfinite(vu)) {
+          return false;
+        }
+        if (vu > row_norm) {
+          row_norm = vu;
+        }
+      }
+    }
+    if (!isfinite(rv[r])) {
+      return false;
+    }
+    if (row_norm < 1.0e-280) {
+      for (int c = 0; c < 3; ++c) {
+        if (cell > 0) {
+          lo[r * 3 + c] = 0.0;
+        }
+        di[r * 3 + c] = 0.0;
+        if (cell + 1 < n_cells) {
+          up[r * 3 + c] = 0.0;
+        }
+      }
+      di[r * 3 + r] = 1.0;
+      rv[r]         = 0.0;
+    } else {
+      const double inv = 1.0 / row_norm;
+      for (int c = 0; c < 3; ++c) {
+        if (cell > 0) {
+          lo[r * 3 + c] *= inv;
+        }
+        di[r * 3 + c] *= inv;
+        if (cell + 1 < n_cells) {
+          up[r * 3 + c] *= inv;
+        }
+      }
+      rv[r] *= inv;
+    }
+  }
+  return true;
+}
+
 // Coalesced SoA Batched 3x3 Block-Thomas kernel (P1-8):
 //   M layout: [cell][9][batch]  -> stride-1 across adjacent threads in a warp!
 //   V layout: [cell][3][batch]  -> stride-1 across adjacent threads in a warp!
@@ -589,7 +658,8 @@ __global__ void batch_block_thomas_soa_kernel(
   load_m(upper_soa, 0, up);
   load_v(rhs_soa, 0, rv);
 
-  if (!solve_3x3_pivoted(di, up, rv, n_cells > 1, cp_cur, dp_cur)) {
+  if (!equilibrate_block_row(0, n_cells, lo, di, up, rv) ||
+      !solve_3x3_pivoted(di, up, rv, n_cells > 1, cp_cur, dp_cur)) {
     status_out[b] = -1;
     return;
   }
@@ -601,6 +671,10 @@ __global__ void batch_block_thomas_soa_kernel(
     load_m(diag_soa, i, di);
     load_m(upper_soa, i, up);
     load_v(rhs_soa, i, rv);
+    if (!equilibrate_block_row(i, n_cells, lo, di, up, rv)) {
+      status_out[b] = -(i + 1);
+      return;
+    }
     for (int k = 0; k < 9; ++k) {
       cp_prev[k] = cp_cur[k];
     }
@@ -665,7 +739,8 @@ int oled_sim_cuda_malloc(void **ptr, size_t bytes) {
 }
 
 int oled_sim_cuda_free(void *ptr) {
-  return (cudaFree(ptr) == cudaSuccess) ? 0 : -1;
+  const cudaError_t err = cudaFree(ptr);
+  return (err == cudaSuccess || err == cudaErrorCudartUnloading) ? 0 : -1;
 }
 
 int oled_sim_cuda_malloc_host(void **ptr, size_t bytes) {
@@ -673,7 +748,8 @@ int oled_sim_cuda_malloc_host(void **ptr, size_t bytes) {
 }
 
 int oled_sim_cuda_free_host(void *ptr) {
-  return (cudaFreeHost(ptr) == cudaSuccess) ? 0 : -1;
+  const cudaError_t err = cudaFreeHost(ptr);
+  return (err == cudaSuccess || err == cudaErrorCudartUnloading) ? 0 : -1;
 }
 
 int oled_sim_cuda_memcpy_h2d(void *dst, const void *src, size_t bytes,
@@ -728,9 +804,8 @@ int oled_sim_cuda_stream_destroy(void *stream) {
   if (stream == nullptr) {
     return 0;
   }
-  return (cudaStreamDestroy(static_cast<cudaStream_t>(stream)) == cudaSuccess)
-             ? 0
-             : -1;
+  const cudaError_t err = cudaStreamDestroy(static_cast<cudaStream_t>(stream));
+  return (err == cudaSuccess || err == cudaErrorCudartUnloading) ? 0 : -1;
 }
 
 int oled_sim_cuda_stream_sync(void *stream) {
@@ -766,25 +841,51 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
     return -1;
   }
 
-  auto &mm           = sim::base::memory_manager::instance();
-  auto stream        = static_cast<cudaStream_t>(mm.default_stream());
-  const size_t nl    = static_cast<size_t>(num_layers);
-  const size_t nz    = static_cast<size_t>(num_z_pts);
-  const size_t nw    = static_cast<size_t>(num_lambda);
-  const size_t tot   = (3U * nl + 2U * nz + 7U * nw) * sizeof(double);
+  auto &mm              = sim::base::memory_manager::instance();
+  void *pooled_stream   = mm.acquire_stream();
+  const bool own_stream = (pooled_stream != nullptr);
+  auto stream           = static_cast<cudaStream_t>(own_stream ? pooled_stream
+                                                               : mm.default_stream());
+  const size_t nl       = static_cast<size_t>(num_layers);
+  const size_t nz       = static_cast<size_t>(num_z_pts);
+  const size_t nw       = static_cast<size_t>(num_lambda);
+  const size_t tot      = (3U * nl + 2U * nz + 7U * nw) * sizeof(double);
 
-  size_t alloc_bytes = 0;
-  double *d_arena    = nullptr;
+  size_t alloc_bytes    = 0;
+  double *d_arena       = nullptr;
   try {
     d_arena =
         static_cast<double *>(mm.acquire_device_scratch(tot, alloc_bytes));
   } catch (...) {
+    if (own_stream && pooled_stream != nullptr) {
+      mm.release_stream(pooled_stream);
+    }
     return -2;
   }
-  auto cleanup = [&]() {
+  bool stream_synced = false;
+  auto cleanup       = [&]() {
+    bool safe_to_pool = stream_synced;
+    if (!stream_synced && d_arena != nullptr) {
+      const cudaError_t sync_err = (stream != nullptr)
+                                             ? cudaStreamSynchronize(stream)
+                                             : cudaDeviceSynchronize();
+      safe_to_pool               = (sync_err == cudaSuccess);
+    }
     if (d_arena != nullptr) {
-      mm.release_device_scratch(d_arena, alloc_bytes);
+      if (safe_to_pool) {
+        mm.release_device_scratch(d_arena, alloc_bytes);
+      } else {
+        mm.deallocate_device(d_arena, alloc_bytes);
+      }
       d_arena = nullptr;
+    }
+    if (own_stream && pooled_stream != nullptr) {
+      if (safe_to_pool) {
+        mm.release_stream(pooled_stream);
+      } else {
+        oled_sim_cuda_stream_destroy(pooled_stream);
+      }
+      pooled_stream = nullptr;
     }
   };
 
@@ -839,7 +940,18 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
       cudaMemcpyAsync(out_spp, d_spp, wb, cudaMemcpyDeviceToHost, stream), -3);
   SIM_CUDA_CHECK(
       cudaMemcpyAsync(out_abs, d_abs, wb, cudaMemcpyDeviceToHost, stream), -3);
-  SIM_CUDA_CHECK(cudaStreamSynchronize(stream), -3);
+  if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    if (d_arena != nullptr) {
+      mm.deallocate_device(d_arena, alloc_bytes);
+      d_arena = nullptr;
+    }
+    if (own_stream && pooled_stream != nullptr) {
+      oled_sim_cuda_stream_destroy(pooled_stream);
+      pooled_stream = nullptr;
+    }
+    return -3;
+  }
+  stream_synced = true;
 
   cleanup();
   return 0;
@@ -858,8 +970,17 @@ int oled_sim_cuda_batch_block_thomas_soa(int batch_size, int n_cells,
     return -1;
   }
 
-  auto &mm    = sim::base::memory_manager::instance();
-  auto stream = static_cast<cudaStream_t>(mm.default_stream());
+  std::vector<int> local_status;
+  if (status_out == nullptr) {
+    local_status.assign(static_cast<size_t>(batch_size), 0);
+  }
+  int *host_stat = (status_out != nullptr) ? status_out : local_status.data();
+
+  auto &mm       = sim::base::memory_manager::instance();
+  void *pooled_stream   = mm.acquire_stream();
+  const bool own_stream = (pooled_stream != nullptr);
+  auto stream           = static_cast<cudaStream_t>(own_stream ? pooled_stream
+                                                               : mm.default_stream());
   const size_t tb =
       static_cast<size_t>(batch_size) * static_cast<size_t>(n_cells);
   const size_t me    = tb * 9U;
@@ -874,12 +995,35 @@ int oled_sim_cuda_batch_block_thomas_soa(int batch_size, int n_cells,
   try {
     d_arena = static_cast<char *>(mm.acquire_device_scratch(tot, alloc_bytes));
   } catch (...) {
+    if (own_stream && pooled_stream != nullptr) {
+      mm.release_stream(pooled_stream);
+    }
     return -2;
   }
-  auto cleanup = [&]() {
+  bool stream_synced = false;
+  auto cleanup       = [&]() {
+    bool safe_to_pool = stream_synced;
+    if (!stream_synced && d_arena != nullptr) {
+      const cudaError_t sync_err = (stream != nullptr)
+                                             ? cudaStreamSynchronize(stream)
+                                             : cudaDeviceSynchronize();
+      safe_to_pool               = (sync_err == cudaSuccess);
+    }
     if (d_arena != nullptr) {
-      mm.release_device_scratch(d_arena, alloc_bytes);
+      if (safe_to_pool) {
+        mm.release_device_scratch(d_arena, alloc_bytes);
+      } else {
+        mm.deallocate_device(d_arena, alloc_bytes);
+      }
       d_arena = nullptr;
+    }
+    if (own_stream && pooled_stream != nullptr) {
+      if (safe_to_pool) {
+        mm.release_stream(pooled_stream);
+      } else {
+        oled_sim_cuda_stream_destroy(pooled_stream);
+      }
+      pooled_stream = nullptr;
     }
   };
 
@@ -909,16 +1053,25 @@ int oled_sim_cuda_batch_block_thomas_soa(int batch_size, int n_cells,
       batch_size, n_cells, d_lo, d_di, d_up, d_rhs, d_cp, d_dp, d_sol, d_stat);
   SIM_CUDA_CHECK(cudaGetLastError(), -3);
 
-  std::vector<int> local_status(static_cast<size_t>(batch_size), 0);
-  int *host_stat = (status_out != nullptr) ? status_out : local_status.data();
   SIM_CUDA_CHECK(
       cudaMemcpyAsync(host_stat, d_stat, sb, cudaMemcpyDeviceToHost, stream),
       -3);
   SIM_CUDA_CHECK(
       cudaMemcpyAsync(sol_soa, d_sol, vb, cudaMemcpyDeviceToHost, stream), -3);
-  SIM_CUDA_CHECK(cudaStreamSynchronize(stream), -3);
+  if (cudaStreamSynchronize(stream) != cudaSuccess) {
+    if (d_arena != nullptr) {
+      mm.deallocate_device(d_arena, alloc_bytes);
+      d_arena = nullptr;
+    }
+    if (own_stream && pooled_stream != nullptr) {
+      oled_sim_cuda_stream_destroy(pooled_stream);
+      pooled_stream = nullptr;
+    }
+    return -3;
+  }
+  stream_synced = true;
 
-  int any_err = 0;
+  int any_err   = 0;
   for (int b = 0; b < batch_size; ++b) {
     if (host_stat[b] != 0) {
       any_err = -4;

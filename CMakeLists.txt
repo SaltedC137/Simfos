@@ -140,6 +140,7 @@ if(BUILD_OLED_SIM_PYTHON)
 endif()
 
 # 5. Optional CUDA GPU backend compiled strictly with NVIDIA nvcc
+set(OLED_SIM_WITH_CUDA OFF)
 set(OLED_SIM_EXTRA_SOURCES "")
 if(BUILD_OLED_SIM_CUDA)
     if(NOT CMAKE_CUDA_COMPILER OR NOT CMAKE_CUDA_COMPILER MATCHES "nvcc(\\.exe)?$")
@@ -175,6 +176,7 @@ if(BUILD_OLED_SIM_CUDA)
     endif()
 
     find_package(CUDAToolkit REQUIRED)
+    set(OLED_SIM_WITH_CUDA ON)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_EXTENSIONS OFF)
@@ -220,6 +222,7 @@ set_target_properties(oledsim PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 
+target_compile_features(oledsim PUBLIC cxx_std_20)
 oled_sim_apply_compile_settings(oledsim)
 
 target_include_directories(oledsim PUBLIC
@@ -240,19 +243,19 @@ if(BUILD_OLED_SIM_CUDA)
     target_link_libraries(oledsim PUBLIC CUDA::cudart)
 endif()
 
-target_link_libraries(oledsim PRIVATE nlohmann_json::nlohmann_json)
+target_include_directories(oledsim PRIVATE $<BUILD_INTERFACE:$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>>)
 
 if(TARGET Eigen3::Eigen)
     target_link_libraries(oledsim PUBLIC Eigen3::Eigen)
     target_compile_definitions(oledsim PUBLIC OLED_SIM_HAS_EIGEN=1)
 endif()
 
-if(TARGET TBB::tbb)
+if(OLED_SIM_WITH_TBB AND TARGET TBB::tbb)
     target_link_libraries(oledsim PUBLIC TBB::tbb)
     target_compile_definitions(oledsim PUBLIC OLED_SIM_HAS_TBB=1)
 endif()
 
-if(OpenMP_CXX_FOUND)
+if(OLED_SIM_WITH_OPENMP)
     target_link_libraries(oledsim PUBLIC OpenMP::OpenMP_CXX)
 endif()
 

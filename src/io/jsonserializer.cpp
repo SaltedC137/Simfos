@@ -110,6 +110,7 @@ std::string to_json_string(const simulation_result &res, int indent) {
 
   j["exciton"] = {
       {"success", res.exciton.success},
+      {"reached_1000_cd_m2", res.exciton.reached_1000_cd_m2},
       {"k_risc_inv_s", res.exciton.k_risc_inv_s},
       {"eqe_max_percent", res.exciton.eqe_max * 100.0},
       {"eqe_at_1000_percent", res.exciton.eqe_at_1000 * 100.0},

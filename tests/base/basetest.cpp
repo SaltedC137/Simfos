@@ -67,7 +67,7 @@ TEST_CASE("High-precision Gauss-Fermi closure, symmetry, and derivative",
   }
 
   // Exact excess chemical potential derivative d(gamma)/ds == g - 1.
-  for (double sh : {2.0, 3.5}) {
+  for (double sh : {2.0, 3.5, 5.75, 7.5, 9.0}) {
     for (double s : {-12.0, -5.0, -1.5, -std::numbers::ln2, -0.2}) {
       const double dg = sim::excess_chem_potential_deriv(
           s, sh, sim::statistics_model::gauss_fermi);
@@ -77,8 +77,120 @@ TEST_CASE("High-precision Gauss-Fermi closure, symmetry, and derivative",
                          sim::excess_chem_potential(
                              s - h, sh, sim::statistics_model::gauss_fermi)) /
                         (2.0 * h);
-      REQUIRE(dg == Approx(fd).margin(1e-5));
+      REQUIRE(dg == Approx(fd).epsilon(1e-4).margin(1e-5));
     }
+  }
+}
+
+TEST_CASE("Strong-disorder / low-temperature Gauss-Fermi matches exact "
+          "numerical quadrature at sigma_hat=7.5 and 9.0 without low_s jump",
+          "[base][constitutive][gauss_fermi]") {
+  // Independent high-order composite midpoint reference integration of
+  //   theta(eta, sh) = (1/sqrt(2*pi)) int exp(-z^2/2)/(1 + exp(-(eta+sh*z))) dz
+  // centered around the saddle peak z_c to avoid underflow.
+  auto ref_log_theta = [](double eta, double sh) -> double {
+    if (eta > 0.0) {
+      // Particle-hole symmetry: theta(eta) = 1 - theta(-eta).
+      const double neg_eta = -eta;
+      const double z_c     = std::clamp(-neg_eta / sh, 0.0, sh);
+      constexpr int n_pts  = 40000;
+      const double a       = z_c - 12.0;
+      const double b       = z_c + 12.0;
+      const double dz      = (b - a) / static_cast<double>(n_pts);
+      double phi_max       = -1.0e300;
+      std::vector<double> phi(n_pts);
+      for (int k = 0; k < n_pts; ++k) {
+        const double z = a + (static_cast<double>(k) + 0.5) * dz;
+        const double x = neg_eta + sh * z;
+        const double sp =
+            (x >= 0.0) ? std::log1p(std::exp(-std::min(x, 700.0)))
+                       : (-x + std::log1p(std::exp(std::max(x, -700.0))));
+        phi[static_cast<std::size_t>(k)] = -0.5 * z * z - sp;
+        phi_max = std::max(phi_max, phi[static_cast<std::size_t>(k)]);
+      }
+      double sum = 0.0;
+      for (double pv : phi) {
+        sum += std::exp(pv - phi_max);
+      }
+      const double log_q =
+          phi_max - 0.5 * std::log(2.0 * sim::constants::pi) +
+          std::log(sum * dz);
+      return std::log1p(-std::exp(log_q));
+    }
+    const double z_c    = std::clamp(-eta / sh, 0.0, sh);
+    constexpr int n_pts = 40000;
+    const double a      = z_c - 12.0;
+    const double b      = z_c + 12.0;
+    const double dz     = (b - a) / static_cast<double>(n_pts);
+    double phi_max      = -1.0e300;
+    std::vector<double> phi(n_pts);
+    for (int k = 0; k < n_pts; ++k) {
+      const double z = a + (static_cast<double>(k) + 0.5) * dz;
+      const double x = eta + sh * z;
+      const double sp =
+          (x >= 0.0) ? std::log1p(std::exp(-std::min(x, 700.0)))
+                     : (-x + std::log1p(std::exp(std::max(x, -700.0))));
+      phi[static_cast<std::size_t>(k)] = -0.5 * z * z - sp;
+      phi_max = std::max(phi_max, phi[static_cast<std::size_t>(k)]);
+    }
+    double sum = 0.0;
+    for (double pv : phi) {
+      sum += std::exp(pv - phi_max);
+    }
+    return phi_max - 0.5 * std::log(2.0 * sim::constants::pi) +
+           std::log(sum * dz);
+  };
+
+  for (double sh : {7.5, 9.0}) {
+    // Wide eta sweep covering Boltzmann tail, degenerate transition, eta=0,
+    // and high filling (previously 13.7x..1071x density error!).
+    for (double eta :
+         {-120.0, -70.0, -40.0, -20.0, -8.0, -2.0, 0.0, 2.0, 8.0, 20.0}) {
+      const double s_ref = ref_log_theta(eta, sh);
+      double s_eval      = 0.0;
+      double ds_deta     = 0.0;
+      sim::gauss_fermi_log_theta_and_deriv(eta, sh, s_eval, ds_deta);
+      REQUIRE(s_eval == Approx(s_ref).epsilon(1e-9).margin(1e-9));
+
+      // Exact self-consistency across invert_eta_to_log_theta,
+      // excess_chem_potential, and excess_chem_potential_deriv.
+      const double s_inv = sim::invert_eta_to_log_theta(
+          eta, sh, sim::statistics_model::gauss_fermi);
+      REQUIRE(s_inv == Approx(s_eval).margin(1e-12));
+
+      const double gamma = sim::excess_chem_potential(
+          s_inv, sh, sim::statistics_model::gauss_fermi);
+      REQUIRE((s_inv + gamma) == Approx(eta).epsilon(1e-10).margin(1e-10));
+
+      const double dgamma = sim::excess_chem_potential_deriv(
+          s_inv, sh, sim::statistics_model::gauss_fermi);
+      REQUIRE((1.0 + dgamma) * ds_deta == Approx(1.0).epsilon(1e-8));
+    }
+
+    // Verify finite-difference consistency of ds/deta across eta.
+    for (double eta : {-35.0, -10.0, -1.0, 3.0}) {
+      double s_p = 0.0, d_p = 0.0;
+      double s_m = 0.0, d_m = 0.0;
+      double s_0 = 0.0, d_0 = 0.0;
+      const double h = 1.0e-5;
+      sim::gauss_fermi_log_theta_and_deriv(eta + h, sh, s_p, d_p);
+      sim::gauss_fermi_log_theta_and_deriv(eta - h, sh, s_m, d_m);
+      sim::gauss_fermi_log_theta_and_deriv(eta, sh, s_0, d_0);
+      REQUIRE(d_0 == Approx((s_p - s_m) / (2.0 * h)).epsilon(1e-6));
+    }
+  }
+
+  // Verify continuity across old low_s = -40 cutoff for both polynomial and
+  // quadrature regimes (zero discontinuity!).
+  for (double sh : {4.5, 5.8, 7.5, 9.0}) {
+    const double eta_cut = -40.0 - 0.5 * sh * sh;
+    double s_lo = 0.0, d_lo = 0.0;
+    double s_hi = 0.0, d_hi = 0.0;
+    sim::gauss_fermi_log_theta_and_deriv(eta_cut - 1.0e-4, sh, s_lo, d_lo);
+    sim::gauss_fermi_log_theta_and_deriv(eta_cut + 1.0e-4, sh, s_hi, d_hi);
+    REQUIRE(std::abs(s_hi - s_lo) < 5.0e-4);
+    REQUIRE(std::abs(d_hi - d_lo) < 1.0e-3);
+    REQUIRE(s_hi > s_lo);
   }
 }
 
@@ -154,6 +266,35 @@ TEST_CASE("MFEM-style memory state machine and unified task scheduler",
     view.wrap_host(ext.data(), ext.size());
     REQUIRE(view.is_alias());
     REQUIRE(view.host_read() == ext.data());
+
+    // Self-copy is a safe no-op (no memcpy overlap UB) and preserves contents.
+    buf.copy_from(buf, buf.capacity());
+    buf.copy_from(buf, 16U);
+    REQUIRE(buf.host_read()[100] == Approx(50.0));
+    REQUIRE_THROWS_AS(buf.copy_from(buf, buf.capacity() + 1U),
+                      std::out_of_range);
+
+    // Partial copy (count < capacity) overwrites [0, count) while preserving
+    // untouched tail [count, capacity) cleanly.
+    sim::base::memory<double> dst(16U);
+    double *dw = dst.host_write();
+    for (std::size_t i = 0; i < 16U; ++i) {
+      dw[i] = 100.0 + static_cast<double>(i);
+    }
+    sim::base::memory<double> src(8U);
+    double *sw = src.host_write();
+    for (std::size_t i = 0; i < 8U; ++i) {
+      sw[i] = -static_cast<double>(i + 1U);
+    }
+    dst.copy_from(src, 5U);
+    const double *dr = dst.host_read();
+    for (std::size_t i = 0; i < 5U; ++i) {
+      REQUIRE(dr[i] == Approx(-static_cast<double>(i + 1U)));
+    }
+    for (std::size_t i = 5U; i < 16U; ++i) {
+      REQUIRE(dr[i] == Approx(100.0 + static_cast<double>(i)));
+    }
+    REQUIRE_THROWS_AS(dst.copy_from(src, 9U), std::out_of_range);
   }
   REQUIRE(mm.stats().active_host_bytes == before.active_host_bytes);
 

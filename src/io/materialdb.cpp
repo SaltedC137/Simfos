@@ -67,6 +67,11 @@ std::string normalize_unicode_chem(const std::string &input) {
         i += 3U;
         continue;
       }
+      if (b1 == 0x84U && b2 == 0xABU) { // U+212B 'Å' Angstrom sign
+        out.push_back('A');
+        i += 3U;
+        continue;
+      }
     }
     if (b0 == 0xC2U && i + 1U < input.size()) {
       const auto b1 = static_cast<unsigned char>(input[i + 1U]);
@@ -102,8 +107,11 @@ layer_role parse_role(const std::string &r) {
   if (low == "ebl") {
     return layer_role::ebl;
   }
-  if (low == "eml" || low == "emitter" || low == "host") {
+  if (low == "eml" || low == "emitter") {
     return layer_role::eml;
+  }
+  if (low == "host") {
+    return layer_role::host;
   }
   if (low == "hbl") {
     return layer_role::hbl;
@@ -151,6 +159,8 @@ std::string role_to_string(layer_role r) {
     return "eil";
   case layer_role::cathode:
     return "cathode";
+  case layer_role::host:
+    return "host";
   default:
     return "unknown";
   }

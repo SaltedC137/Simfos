@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <regex>
+#include <sstream>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -21,6 +22,31 @@ namespace sim {
 namespace {
 
 using json = nlohmann::json;
+
+// Null-safe JSON helpers preventing nlohmann::json::type_error.302 when LLM
+// extraction emits explicit JSON null values for optional fields.
+std::string safe_get_string(const json &obj, const char *key,
+                            const std::string &fallback = "") {
+  if (!obj.is_object()) {
+    return fallback;
+  }
+  const auto it = obj.find(key);
+  if (it == obj.end() || !it->is_string()) {
+    return fallback;
+  }
+  return it->get<std::string>();
+}
+
+const json *find_array_field(const json &obj, const char *key) noexcept {
+  if (!obj.is_object()) {
+    return nullptr;
+  }
+  const auto it = obj.find(key);
+  if (it == obj.end() || !it->is_array()) {
+    return nullptr;
+  }
+  return &(*it);
+}
 
 // Parses numeric JSON values OR strings such as "≈0.01", "~0.05", "<0.02",
 // "36±3", "2.5-3.5".
@@ -69,20 +95,25 @@ struct parsed_obs {
   std::string conditions;
 };
 
-std::optional<parsed_obs> pick_preferred_observation(const json &obs_array) {
-  if (!obs_array.is_array() || obs_array.empty()) {
+std::optional<parsed_obs> pick_preferred_observation(const json *obs_array) {
+  if (obs_array == nullptr || !obs_array->is_array() || obs_array->empty()) {
     return std::nullopt;
   }
   std::optional<parsed_obs> fallback;
-  for (const auto &item : obs_array) {
-    if (!item.is_object() || !item.contains("value")) {
+  for (const auto &item : *obs_array) {
+    if (!item.is_object()) {
       continue;
     }
-    const auto num = parse_numeric_value(item["value"]);
+    const auto val_it = item.find("value");
+    if (val_it == item.end()) {
+      continue;
+    }
+    const auto num = parse_numeric_value(*val_it);
     if (!num.has_value()) {
       continue;
     }
-    parsed_obs obs{*num, item.value("unit", ""), item.value("conditions", "")};
+    parsed_obs obs{*num, safe_get_string(item, "unit"),
+                   safe_get_string(item, "conditions")};
     if (!fallback.has_value()) {
       fallback = obs;
     }
@@ -129,15 +160,78 @@ double normalize_mobility_m2_vs(const parsed_obs &obs) noexcept {
 
 double normalize_wavelength_nm(const parsed_obs &obs) noexcept {
   const std::string u = io::to_lower_ascii(obs.unit);
-  if (u.find("um") != std::string::npos || u.find("µm") != std::string::npos) {
+  if (u.find("um") != std::string::npos ||
+      u.find("\xC2\xB5m") != std::string::npos ||
+      u.find("\xCE\xBCm") != std::string::npos) {
     return obs.value * 1000.0;
   }
   return obs.value;
 }
 
+std::optional<double> normalize_fwhm_nm(const parsed_obs &obs,
+                                        std::optional<double> lambda_em_nm,
+                                        const std::string &sample_name,
+                                        std::string *warning_out = nullptr) {
+  const std::string u = io::to_lower_ascii(io::trim_ws(obs.unit));
+  const bool is_mev   = (u.find("mev") != std::string::npos);
+  const bool is_ev =
+      (!is_mev && (u == "ev" || u.find("ev") != std::string::npos));
+  if (is_mev || is_ev) {
+    const double de_ev = is_mev ? (obs.value * 1.0e-3) : obs.value;
+    if (de_ev <= 0.0 || !lambda_em_nm.has_value() || *lambda_em_nm <= 0.0) {
+      std::string msg = "Skipped energy-unit FWHM (";
+      msg += std::to_string(obs.value);
+      msg += " ";
+      msg += obs.unit;
+      msg += ") for '";
+      msg += sample_name;
+      msg += "' because lambda_em_nm is unknown";
+      LOG(WARNING) << msg;
+      if (warning_out != nullptr) {
+        *warning_out = std::move(msg);
+      }
+      return std::nullopt;
+    }
+    return (de_ev * (*lambda_em_nm) * (*lambda_em_nm)) / 1239.841984;
+  }
+  if (obs.value <= 0.0) {
+    return std::nullopt;
+  }
+  return normalize_wavelength_nm(obs);
+}
+
+bool is_non_emitting_role(layer_role r) noexcept {
+  return r == layer_role::anode || r == layer_role::hil ||
+         r == layer_role::htl || r == layer_role::ebl ||
+         r == layer_role::host || r == layer_role::hbl ||
+         r == layer_role::etl || r == layer_role::eil ||
+         r == layer_role::cathode;
+}
+
+std::vector<std::string> split_layer_components_norm(const std::string &label) {
+  static const std::regex k_prefix_re(
+      R"(^\s*[\d\.]+\s*(?:wt|vol|mol)?\s*%\s*(.+)$)", std::regex::icase);
+  std::vector<std::string> keys;
+  std::stringstream ss(label);
+  std::string part;
+  while (std::getline(ss, part, ':')) {
+    std::string t = io::trim_ws(part);
+    std::smatch m;
+    if (std::regex_match(t, m, k_prefix_re)) {
+      t = io::trim_ws(m[1].str());
+    }
+    const std::string nk = prior_material_library::normalize_key(t);
+    if (!nk.empty()) {
+      keys.push_back(nk);
+    }
+  }
+  return keys;
+}
+
 struct lit_material_overlay {
   std::string sample_id;
   std::string sample_name;
+  layer_role resolved_role = layer_role::unknown;
   std::optional<double> homo_ev;
   std::optional<double> lumo_ev;
   std::optional<double> t1_ev;
@@ -147,45 +241,54 @@ struct lit_material_overlay {
   std::optional<double> plqy;
   std::optional<double> mu_e_m2_vs;
   std::optional<double> mu_h_m2_vs;
+  std::string fwhm_warning;
 };
 
-void apply_lit_overlay(const lit_material_overlay &ov, material_params &mat) {
+void apply_lit_overlay(const lit_material_overlay &ov, material_params &mat,
+                       bool apply_electronic, bool apply_emission) {
   bool any = false;
-  if (ov.homo_ev.has_value()) {
-    mat.homo_ev = *ov.homo_ev;
-    any         = true;
+  if (apply_electronic) {
+    if (ov.homo_ev.has_value()) {
+      mat.homo_ev = *ov.homo_ev;
+      any         = true;
+    }
+    if (ov.lumo_ev.has_value()) {
+      mat.lumo_ev = *ov.lumo_ev;
+      any         = true;
+    }
+    if (ov.mu_e_m2_vs.has_value()) {
+      mat.mu_e_m2_vs = *ov.mu_e_m2_vs;
+      any            = true;
+    }
+    if (ov.mu_h_m2_vs.has_value()) {
+      mat.mu_h_m2_vs = *ov.mu_h_m2_vs;
+      any            = true;
+    }
   }
-  if (ov.lumo_ev.has_value()) {
-    mat.lumo_ev = *ov.lumo_ev;
-    any         = true;
-  }
-  if (ov.t1_ev.has_value()) {
-    mat.t1_ev = *ov.t1_ev;
-    any       = true;
-  }
-  if (ov.delta_est_ev.has_value()) {
-    mat.delta_est_ev = *ov.delta_est_ev;
-    any              = true;
-  }
-  if (ov.lambda_em_nm.has_value()) {
-    mat.lambda_em_nm = *ov.lambda_em_nm;
-    any              = true;
-  }
-  if (ov.fwhm_nm.has_value()) {
-    mat.fwhm_nm = *ov.fwhm_nm;
-    any         = true;
-  }
-  if (ov.plqy.has_value()) {
-    mat.plqy = *ov.plqy;
-    any      = true;
-  }
-  if (ov.mu_e_m2_vs.has_value()) {
-    mat.mu_e_m2_vs = *ov.mu_e_m2_vs;
-    any            = true;
-  }
-  if (ov.mu_h_m2_vs.has_value()) {
-    mat.mu_h_m2_vs = *ov.mu_h_m2_vs;
-    any            = true;
+  if (apply_emission) {
+    if (ov.t1_ev.has_value()) {
+      mat.t1_ev = *ov.t1_ev;
+      any       = true;
+    }
+    if (ov.delta_est_ev.has_value()) {
+      mat.delta_est_ev = *ov.delta_est_ev;
+      any              = true;
+    }
+    if (ov.lambda_em_nm.has_value()) {
+      mat.lambda_em_nm = *ov.lambda_em_nm;
+      any              = true;
+      if (mat.provenance.find("lit_lambda") == std::string::npos) {
+        mat.provenance += "+lit_lambda";
+      }
+    }
+    if (ov.fwhm_nm.has_value()) {
+      mat.fwhm_nm = *ov.fwhm_nm;
+      any         = true;
+    }
+    if (ov.plqy.has_value()) {
+      mat.plqy = *ov.plqy;
+      any      = true;
+    }
   }
   if (any && mat.provenance.find("literature") == std::string::npos) {
     mat.provenance = "literature+" + mat.provenance;
@@ -225,11 +328,15 @@ std::vector<std::string> json_literature_provider::list_device_labels() const {
   }
   try {
     const json doc  = json::parse(ifs);
-    const json data = doc.contains("data") ? doc["data"] : doc;
-    if (data.contains("devices") && data["devices"].is_array()) {
-      for (const auto &d : data["devices"]) {
-        if (d.contains("label") && d["label"].is_string()) {
-          labels.push_back(d["label"].get<std::string>());
+    const json &data =
+        (doc.is_object() && doc.contains("data") && doc["data"].is_object())
+            ? doc["data"]
+            : doc;
+    if (const json *devices = find_array_field(data, "devices")) {
+      for (const auto &d : *devices) {
+        const std::string lbl = safe_get_string(d, "label");
+        if (!lbl.empty()) {
+          labels.push_back(lbl);
         }
       }
     }
@@ -255,74 +362,93 @@ json_literature_provider::load_device(const std::string &device_label) const {
     return std::nullopt;
   }
   try {
-    const json doc  = json::parse(ifs);
-    const json data = doc.contains("data") ? doc["data"] : doc;
-    if (!data.contains("devices") || !data["devices"].is_array()) {
+    const json doc   = json::parse(ifs);
+    const json &data =
+        (doc.is_object() && doc.contains("data") && doc["data"].is_object())
+            ? doc["data"]
+            : doc;
+    const json *devices = find_array_field(data, "devices");
+    if (devices == nullptr) {
       return std::nullopt;
     }
 
     std::unordered_map<std::string, material_params> lit_materials;
     std::unordered_map<std::string, lit_material_overlay> overlays_by_id;
 
-    if (data.contains("materials") && data["materials"].is_array()) {
-      for (const auto &m : data["materials"]) {
-        const std::string sname = m.value("sample_name", "");
-        const std::string sid   = m.value("sample_id", "");
+    if (const json *materials = find_array_field(data, "materials")) {
+      for (const auto &m : *materials) {
+        if (!m.is_object()) {
+          continue;
+        }
+        const std::string sname = safe_get_string(m, "sample_name");
+        const std::string sid   = safe_get_string(m, "sample_id");
         if (sname.empty()) {
           continue;
         }
 
+        const auto prior_opt = prior_lib_.lookup(sname);
         lit_material_overlay ov{};
-        ov.sample_id   = sid;
-        ov.sample_name = sname;
+        ov.sample_id     = sid;
+        ov.sample_name   = sname;
+        ov.resolved_role = prior_opt.has_value() ? prior_opt->role
+                                                 : layer_role::unknown;
 
-        material_params mp =
-            prior_lib_.lookup(sname).value_or(material_params{});
-        mp.name       = sname;
-        mp.provenance = "literature";
+        material_params mp = prior_opt.value_or(material_params{});
+        mp.name            = sname;
+        mp.provenance      = "literature";
 
-        if (m.contains("properties") && m["properties"].is_object()) {
-          const auto &props = m["properties"];
-          if (auto obs = pick_preferred_observation(
-                  props.value("HOMO", json::array()))) {
+        const auto props_it = m.find("properties");
+        if (props_it != m.end() && props_it->is_object()) {
+          const auto &props = *props_it;
+          if (auto obs =
+                  pick_preferred_observation(find_array_field(props, "HOMO"))) {
             const double ev = normalize_energy_ev(*obs);
             ov.homo_ev      = (ev > 0.0) ? -ev : ev;
             mp.homo_ev      = *ov.homo_ev;
             mp.provenance += "+lit_homo";
           }
-          if (auto obs = pick_preferred_observation(
-                  props.value("LUMO", json::array()))) {
+          if (auto obs =
+                  pick_preferred_observation(find_array_field(props, "LUMO"))) {
             const double ev = normalize_energy_ev(*obs);
             ov.lumo_ev      = (ev > 0.0) ? -ev : ev;
             mp.lumo_ev      = *ov.lumo_ev;
             mp.provenance += "+lit_lumo";
           }
-          if (auto obs = pick_preferred_observation(
-                  props.value("T1", json::array()))) {
+          if (auto obs =
+                  pick_preferred_observation(find_array_field(props, "T1"))) {
             ov.t1_ev = normalize_energy_ev(*obs);
             mp.t1_ev = *ov.t1_ev;
             mp.provenance += "+lit_t1";
           }
           if (auto obs = pick_preferred_observation(
-                  props.value("deltaEST", json::array()))) {
+                  find_array_field(props, "deltaEST"))) {
             ov.delta_est_ev = normalize_energy_ev(*obs);
             mp.delta_est_ev = *ov.delta_est_ev;
             mp.provenance += "+lit_dest";
           }
           if (auto obs = pick_preferred_observation(
-                  props.value("lambda_em", json::array()))) {
+                  find_array_field(props, "lambda_em"))) {
             ov.lambda_em_nm = normalize_wavelength_nm(*obs);
             mp.lambda_em_nm = *ov.lambda_em_nm;
             mp.provenance += "+lit_lambda";
           }
-          if (auto obs = pick_preferred_observation(
-                  props.value("FWHM", json::array()))) {
-            ov.fwhm_nm = normalize_wavelength_nm(*obs);
-            mp.fwhm_nm = *ov.fwhm_nm;
-            mp.provenance += "+lit_fwhm";
+          if (auto obs =
+                  pick_preferred_observation(find_array_field(props, "FWHM"))) {
+            std::optional<double> known_lambda = ov.lambda_em_nm;
+            if (!known_lambda.has_value() && prior_opt.has_value() &&
+                prior_opt->role == layer_role::eml &&
+                prior_opt->lambda_em_nm > 0.0) {
+              known_lambda = prior_opt->lambda_em_nm;
+            }
+            if (auto fwhm_nm = normalize_fwhm_nm(*obs, known_lambda, sname,
+                                                 &ov.fwhm_warning)) {
+              ov.fwhm_nm = *fwhm_nm;
+              mp.fwhm_nm = *ov.fwhm_nm;
+              mp.provenance += "+lit_fwhm";
+            }
           }
-          if (auto obs = pick_preferred_observation(
-                  props.value("PLQY", json::array()))) {
+          if (auto obs =
+                  pick_preferred_observation(find_array_field(props, "PLQY"))) {
             const std::string u = io::to_lower_ascii(obs->unit);
             const bool is_pct =
                 (u.find('%') != std::string::npos || obs->value > 1.0);
@@ -330,14 +456,14 @@ json_literature_provider::load_device(const std::string &device_label) const {
             mp.plqy = *ov.plqy;
             mp.provenance += "+lit_plqy";
           }
-          if (auto obs = pick_preferred_observation(
-                  props.value("mu_e", json::array()))) {
+          if (auto obs =
+                  pick_preferred_observation(find_array_field(props, "mu_e"))) {
             ov.mu_e_m2_vs = normalize_mobility_m2_vs(*obs);
             mp.mu_e_m2_vs = *ov.mu_e_m2_vs;
             mp.provenance += "+lit_mue";
           }
-          if (auto obs = pick_preferred_observation(
-                  props.value("mu_h", json::array()))) {
+          if (auto obs =
+                  pick_preferred_observation(find_array_field(props, "mu_h"))) {
             ov.mu_h_m2_vs = normalize_mobility_m2_vs(*obs);
             mp.mu_h_m2_vs = *ov.mu_h_m2_vs;
             mp.provenance += "+lit_muh";
@@ -350,14 +476,14 @@ json_literature_provider::load_device(const std::string &device_label) const {
       }
     }
 
-    for (const auto &dev : data["devices"]) {
-      if (dev.value("label", "") != device_label) {
+    for (const auto &dev : *devices) {
+      if (!dev.is_object() || safe_get_string(dev, "label") != device_label) {
         continue;
       }
       std::string stack_str;
-      if (dev.contains("stack") && dev["stack"].is_array() &&
-          !dev["stack"].empty()) {
-        stack_str = dev["stack"][0].value("value", "");
+      if (const json *stack_arr = find_array_field(dev, "stack");
+          stack_arr != nullptr && !stack_arr->empty()) {
+        stack_str = safe_get_string((*stack_arr)[0], "value");
       }
       if (stack_str.empty()) {
         return std::nullopt;
@@ -366,9 +492,11 @@ json_literature_provider::load_device(const std::string &device_label) const {
       assembled_device_bundle bundle = io::parse_device_stack(
           stack_str, device_label, prior_lib_, lit_materials);
 
-      // Apply exact sample_ids linked literature overlays to the EML.
-      if (dev.contains("sample_ids") && dev["sample_ids"].is_array()) {
-        for (const auto &sid_j : dev["sample_ids"]) {
+      // Apply sample_ids linked literature overlays ONLY to matching layer(s),
+      // and NEVER allow pure HTL/ETL/host samples to overwrite EML emission
+      // properties.
+      if (const json *sample_ids = find_array_field(dev, "sample_ids")) {
+        for (const auto &sid_j : *sample_ids) {
           if (!sid_j.is_string()) {
             continue;
           }
@@ -376,17 +504,49 @@ json_literature_provider::load_device(const std::string &device_label) const {
           if (it == overlays_by_id.end()) {
             continue;
           }
+          const auto &ov = it->second;
+          if (!ov.fwhm_warning.empty()) {
+            bundle.warnings.push_back(ov.fwhm_warning);
+          }
+          const std::string norm_s =
+              prior_material_library::normalize_key(ov.sample_name);
+          if (norm_s.empty()) {
+            continue;
+          }
+          const bool sample_non_emitting =
+              is_non_emitting_role(ov.resolved_role);
+
           for (auto &l : bundle.stack.layers) {
-            if (l.is_emitting) {
-              apply_lit_overlay(it->second, l.material);
-              break;
+            const std::string norm_l =
+                prior_material_library::normalize_key(l.label);
+            const bool exact_layer =
+                (norm_s == norm_l) ||
+                (l.is_emitting && norm_l.size() >= 4U &&
+                 norm_s.find(norm_l) != std::string::npos);
+            if (exact_layer) {
+              const bool apply_em = l.is_emitting && !sample_non_emitting;
+              apply_lit_overlay(ov, l.material, true, apply_em);
+              continue;
+            }
+            if (l.is_emitting && l.label.find(':') != std::string::npos) {
+              const auto comp_keys = split_layer_components_norm(l.label);
+              const bool comp_match =
+                  std::find(comp_keys.begin(), comp_keys.end(), norm_s) !=
+                  comp_keys.end();
+              if (comp_match && !sample_non_emitting) {
+                // Emitting guest component matched inside a host:guest blend:
+                // apply emission properties without overwriting host matrix
+                // HOMO/LUMO/mobility.
+                apply_lit_overlay(ov, l.material, false, true);
+              }
             }
           }
         }
       }
 
-      if (dev.contains("CIE") && dev["CIE"].is_array() && !dev["CIE"].empty()) {
-        const std::string ev_txt = dev["CIE"][0].value("evidence", "");
+      if (const json *cie_arr = find_array_field(dev, "CIE");
+          cie_arr != nullptr && !cie_arr->empty()) {
+        const std::string ev_txt = safe_get_string((*cie_arr)[0], "evidence");
         static const std::regex k_el_peak_re(
             R"((?:peak(?:ing)?|emission|maximum)\s*(?:at|of)?\s*(\d{3}(?:\.\d+)?)\s*nm)",
             std::regex::icase);
@@ -405,40 +565,70 @@ json_literature_provider::load_device(const std::string &device_label) const {
             }
           }
         }
+
+        if ((*cie_arr)[0].is_object()) {
+          const auto val_it = (*cie_arr)[0].find("value");
+          if (val_it != (*cie_arr)[0].end() && val_it->is_array() &&
+              val_it->size() == 2U && (*val_it)[0].is_number() &&
+              (*val_it)[1].is_number()) {
+            bundle.target.cie_x_exp = (*val_it)[0].get<double>();
+            bundle.target.cie_y_exp = (*val_it)[1].get<double>();
+          }
+        }
       }
 
       if (auto obs =
-              pick_preferred_observation(dev.value("Von", json::array()))) {
+              pick_preferred_observation(find_array_field(dev, "Von"))) {
         bundle.target.von_exp_v = obs->value;
       }
 
-      if (dev.contains("EQE") && dev["EQE"].is_array()) {
+      if (const json *eqe_arr = find_array_field(dev, "EQE")) {
         static const std::regex k_max_re(R"(\b(?:max|maximum|peak)\b)",
                                          std::regex::icase);
-        static const std::regex k_1000_re(R"(\b1000\b)");
-        static const std::regex k_10000_re(R"(\b10000\b)");
+        static const std::regex k_1000_re(R"((?:^|[^\d,])1,?000(?![\d,]))");
+        static const std::regex k_1000_lum_re(
+            R"((?:^|[^\d,])1,?000(?![\d,])\s*(?:cd\s*(?:/|\s*|\xC2\xB7|\*)\s*m|nits?\b))",
+            std::regex::icase);
+        static const std::regex k_lum_re(
+            R"(\b(?:cd\s*(?:/|\s*|\xC2\xB7|\*)\s*m|nits?\b|luminance\b|brightness\b))",
+            std::regex::icase);
+        static const std::regex k_1000_curr_re(
+            R"((?:^|[^\d,])1,?000(?![\d,])\s*(?:(?:m|u|\xC2\xB5|\xCE\xBC)?a\s*(?:/|\s*)\s*c?m))",
+            std::regex::icase);
+        static const std::regex k_curr_re(
+            R"(\b(?:(?:m|u|\xC2\xB5|\xCE\xBC)?a\s*/\s*c?m|(?:m|u|\xC2\xB5|\xCE\xBC)a\s*c?m\s*\^?\s*-?\s*2|a\s+c?m\s*\^?\s*-\s*2|current\s+density\b))",
+            std::regex::icase);
 
         double explicit_max = -1.0;
         double overall_max  = -1.0;
-        for (const auto &obs : dev["EQE"]) {
-          if (!obs.is_object() || !obs.contains("value")) {
+        for (const auto &obs : *eqe_arr) {
+          if (!obs.is_object()) {
             continue;
           }
-          const auto num = parse_numeric_value(obs["value"]);
+          const auto val_it = obs.find("value");
+          if (val_it == obs.end()) {
+            continue;
+          }
+          const auto num = parse_numeric_value(*val_it);
           if (!num.has_value()) {
             continue;
           }
-          double val          = *num;
-          const std::string u = io::to_lower_ascii(obs.value("unit", ""));
+          double val = *num;
+          const std::string u =
+              io::to_lower_ascii(safe_get_string(obs, "unit"));
           if (u.find('%') == std::string::npos && val > 0.0 && val <= 1.0) {
             val *= 100.0;
           }
-          overall_max            = std::max(overall_max, val);
-          const std::string cond = obs.value("conditions", "");
+          overall_max = std::max(overall_max, val);
+          const std::string cond =
+              io::normalize_unicode_chem(safe_get_string(obs, "conditions"));
           if (std::regex_search(cond, k_max_re)) {
             explicit_max = std::max(explicit_max, val);
-          } else if (std::regex_search(cond, k_1000_re) &&
-                     !std::regex_search(cond, k_10000_re)) {
+          } else if (std::regex_search(cond, k_1000_lum_re) ||
+                     (std::regex_search(cond, k_1000_re) &&
+                      std::regex_search(cond, k_lum_re) &&
+                      !std::regex_search(cond, k_1000_curr_re) &&
+                      !std::regex_search(cond, k_curr_re))) {
             bundle.target.eqe_1000_exp_pct = val;
           }
         }
@@ -450,15 +640,6 @@ json_literature_provider::load_device(const std::string &device_label) const {
         if (bundle.target.eqe_1000_exp_pct > 0.0 &&
             bundle.target.eqe_max_exp_pct < bundle.target.eqe_1000_exp_pct) {
           bundle.target.eqe_max_exp_pct = bundle.target.eqe_1000_exp_pct;
-        }
-      }
-
-      if (dev.contains("CIE") && dev["CIE"].is_array() && !dev["CIE"].empty()) {
-        const auto &val = dev["CIE"][0]["value"];
-        if (val.is_array() && val.size() == 2U && val[0].is_number() &&
-            val[1].is_number()) {
-          bundle.target.cie_x_exp = val[0].get<double>();
-          bundle.target.cie_y_exp = val[1].get<double>();
         }
       }
 

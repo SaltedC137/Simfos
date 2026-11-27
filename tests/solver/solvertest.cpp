@@ -8,8 +8,12 @@ using Catch::Approx;
 using Catch::Detail::Approx;
 #endif
 
+#include <atomic>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_map>
 
 #include "osim.hpp"
 
@@ -212,6 +216,26 @@ TEST_CASE("Optical TMM matches uniform medium F=1, Barnes (1998) exact PEC "
     REQUIRE(r.luminous_efficacy_lm_w > 250.0);
     REQUIRE(r.luminous_efficacy_lm_w < 683.1);
   }
+
+  SECTION("Top-emitting metal anode captures near-field quenching and "
+          "conserves 5-channel energy") {
+    auto st                   = make_three_layer_oled_stack();
+    st.anode_n                = 0.13;
+    st.anode_k                = 3.80; // Reflective Ag anode near thin HTL
+    st.anode_thickness_nm     = 100.0;
+    st.cathode_n              = 1.85;
+    st.cathode_k              = 0.01; // Transparent top electrode
+    st.cathode_thickness_nm   = 80.0;
+    st.layers[0].thickness_nm = 12.0; // Emitter close to lossy metal anode
+
+    const auto r = tmm.solve(st);
+    REQUIRE(r.success);
+    REQUIRE(r.spp_fraction > 0.05);
+    const double sum_frac = r.air_mode_fraction + r.substrate_fraction +
+                            r.waveguide_fraction + r.spp_fraction +
+                            r.absorption_fraction;
+    REQUIRE(sum_frac == Approx(1.0).margin(1e-9));
+  }
 }
 
 // ============================================================================
@@ -307,6 +331,64 @@ TEST_CASE("Exciton kinetics obeys PLQY monotonicity, Baldo TTA J50, and "
     sim::exciton_params bad{};
     bad.k_tta_m3_s = -1.0;
     REQUIRE(!exc_solver.solve(st, {}, opt, bad).success);
+  }
+
+  SECTION("Explicit tadf override works on phosphorescent and fluorescent "
+          "materials while auto_detect inherits material kind") {
+    sim::tmm_result opt{};
+    opt.success                = true;
+    opt.mean_purcell_factor    = 1.20;
+    opt.cavity_plqy            = 0.85;
+    opt.outcoupling_efficiency = 0.25;
+    opt.luminous_efficacy_lm_w = 500.0;
+    opt.mean_photon_energy_ev  = 2.38;
+
+    for (auto base_kind :
+         {sim::emitter_type::phosphorescence, sim::emitter_type::fluorescence}) {
+      auto st                            = make_three_layer_oled_stack();
+      st.layers[1].material.emitter_kind = base_kind;
+      st.layers[1].material.delta_est_ev = 0.04;
+
+      // Default auto_detect inherits material's phosphorescence / fluorescence:
+      // k_risc == 0!
+      sim::exciton_params ep_auto{};
+      REQUIRE(ep_auto.emitter_kind == sim::emitter_type::auto_detect);
+      const auto r_auto = exc_solver.solve(st, {}, opt, ep_auto);
+      REQUIRE(r_auto.success);
+      REQUIRE(r_auto.k_risc_inv_s == Approx(0.0).margin(1e-12));
+
+      // Explicit override to TADF must activate RISC (k_risc > 0) even though
+      // material.emitter_kind is phosphorescence / fluorescence!
+      sim::exciton_params ep_tadf{};
+      ep_tadf.emitter_kind = sim::emitter_type::tadf;
+      ep_tadf.delta_est_ev = 0.04;
+      const auto r_tadf    = exc_solver.solve(st, {}, opt, ep_tadf);
+      REQUIRE(r_tadf.success);
+      REQUIRE(r_tadf.k_risc_inv_s > 1.0e6);
+      if (base_kind == sim::emitter_type::fluorescence) {
+        // TADF harvests triplets -> strictly higher EQE than fluorescence!
+        REQUIRE(r_tadf.eqe_max > r_auto.eqe_max * 2.0);
+      }
+    }
+
+    // Also verify end-to-end through oled_simulator::run_full_simulation.
+    auto st_phos = make_three_layer_oled_stack();
+    st_phos.layers[1].material.emitter_kind = sim::emitter_type::phosphorescence;
+    sim::dd_config dd_cfg{};
+    dd_cfg.v_end_v  = 4.5;
+    dd_cfg.v_step_v = 0.5;
+    sim::oled_simulator engine;
+
+    const auto full_auto = engine.run_full_simulation(st_phos, dd_cfg);
+    REQUIRE(full_auto.success);
+    REQUIRE(full_auto.exciton.k_risc_inv_s == Approx(0.0).margin(1e-12));
+
+    sim::exciton_params override_tadf{};
+    override_tadf.emitter_kind = sim::emitter_type::tadf;
+    const auto full_tadf =
+        engine.run_full_simulation(st_phos, dd_cfg, {}, override_tadf);
+    REQUIRE(full_tadf.success);
+    REQUIRE(full_tadf.exciton.k_risc_inv_s > 1.0e6);
   }
 }
 
@@ -563,4 +645,434 @@ TEST_CASE("Synthetic ground-truth parameter inversion strictly reduces loss "
   REQUIRE(inv.best_loss < inv.initial_loss * 0.35);
   REQUIRE(inv.calibrated_sim.eqe_max_percent ==
           Approx(truth_sim.eqe_max_percent).epsilon(0.15));
+}
+
+TEST_CASE("Parameter inversion clamps low-voltage JV targets to curve.front() "
+          "and strictly honors budget and cancellation",
+          "[solver][inversion]") {
+  const auto st = make_three_layer_oled_stack();
+  sim::dd_config dd_cfg{};
+  dd_cfg.v_start_v = 2.0;
+  dd_cfg.v_end_v   = 5.0;
+  dd_cfg.v_step_v  = 0.5;
+
+  sim::oled_simulator engine;
+  const auto ref_sim = engine.run_full_simulation(st, dd_cfg);
+  REQUIRE(ref_sim.success);
+  REQUIRE(!ref_sim.electrical.iv_curve.empty());
+  const double j_front =
+      std::max(ref_sim.electrical.iv_curve.front().j_total_ma_cm2, 1.0e-9);
+  const double j_back =
+      std::max(ref_sim.electrical.iv_curve.back().j_total_ma_cm2, 1.0e-9);
+  REQUIRE(j_back > j_front * 100.0);
+
+  // Target point strictly below curve.front().voltage_v (0.5 V < 2.0 V) with
+  // current matching curve.front(): loss must be ~0 (not extrapolated from
+  // curve.back()!).
+  sim::experimental_target low_v_target{};
+  low_v_target.device_label    = "low_v_clamp_test";
+  low_v_target.jv_exp_v_ma_cm2 = {{0.5, j_front}};
+
+  sim::inversion_config tiny_cfg{};
+  tiny_cfg.max_evaluations = 4;
+  tiny_cfg.num_restarts    = 1;
+  tiny_cfg.map_prior_reg   = 0.0;
+
+  const auto inv = engine.invert_literature_device(st, low_v_target, dd_cfg, {},
+                                                   {}, tiny_cfg);
+  REQUIRE(inv.success);
+  REQUIRE(inv.initial_loss < 1.0e-6);
+  REQUIRE(inv.best_loss <= inv.initial_loss + 1.0e-12);
+  // Strict evaluation budget compliance even inside initial simplex build!
+  REQUIRE(inv.evaluations <= tiny_cfg.max_evaluations);
+
+  // Verify pre-set cancel_flag stops optimization immediately with 0 search
+  // evaluations.
+  std::atomic<bool> cancel{true};
+  dd_cfg.cancel_flag = &cancel;
+  const auto inv_cancelled = engine.invert_literature_device(
+      st, low_v_target, dd_cfg, {}, {}, tiny_cfg);
+  REQUIRE(!inv_cancelled.success);
+  REQUIRE(inv_cancelled.evaluations == 0);
+}
+
+// ============================================================================
+// 5. REGRESSION TESTS FOR PARSER, LITERATURE JSON, DD CONVERGENCE & CANCEL
+// ============================================================================
+
+namespace {
+
+struct scoped_temp_file {
+  std::filesystem::path path;
+  explicit scoped_temp_file(std::filesystem::path p) : path(std::move(p)) {}
+  ~scoped_temp_file() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+};
+
+} // namespace
+
+TEST_CASE("Host vs emitter role separation, Host:Guest EML, Mg:Ag cathode, "
+          "Unicode Angstrom, nested modifier parens, and PEDOT:PSS override",
+          "[io][parser][regression]") {
+  const std::filesystem::path prior_path =
+      std::filesystem::path(OLED_SIM_SOURCE_DIR) / "config" /
+      "prior_materials.json";
+  sim::prior_material_library prior_lib;
+  std::string err;
+  REQUIRE(prior_lib.load_from_file(prior_path.string(), &err));
+
+  SECTION("CBP host role is layer_role::host and exports role=='host' in JSON") {
+    const auto cbp = prior_lib.lookup("CBP");
+    REQUIRE(cbp.has_value());
+    REQUIRE(cbp->role == sim::layer_role::host);
+    REQUIRE(sim::io::role_to_string(sim::layer_role::host) == "host");
+    REQUIRE(sim::io::parse_role("host") == sim::layer_role::host);
+    REQUIRE(sim::io::parse_role("emitter") == sim::layer_role::eml);
+
+    const auto b = sim::json_literature_provider::parse_stack_string(
+        "ITO/TAPC (30 nm)/CBP (10 nm)/CBP:Ir(ppy)3 (20 nm)/TPBi (40 nm)/"
+        "LiF (1 nm)/Al (100 nm)",
+        "HostRoleCheck", prior_lib);
+    REQUIRE(b.stack.layers.size() == 4U);
+    REQUIRE(b.stack.layers[1].label == "CBP");
+    REQUIRE(b.stack.layers[1].role == sim::layer_role::host);
+    REQUIRE(!b.stack.layers[1].is_emitting);
+
+    const std::string dumped = sim::to_json_string(b.stack, -1);
+    REQUIRE(dumped.find("\"role\":\"host\"") != std::string::npos);
+  }
+
+  SECTION("CBP:Ir(ppy)3 inherits phosphorescence, 514 nm, PLQY 0.95, k_risc==0") {
+    const auto b = sim::json_literature_provider::parse_stack_string(
+        "ITO/TAPC (30 nm)/CBP:Ir(ppy)3 (20 nm)/TPBi (40 nm)/LiF (1 nm)/Al (100 nm)",
+        "PhOLED_Irppy3", prior_lib);
+    REQUIRE(b.stack.layers.size() == 3U);
+    const auto &eml = b.stack.layers[1];
+    REQUIRE(eml.is_emitting);
+    REQUIRE(eml.role == sim::layer_role::eml);
+    REQUIRE(eml.material.emitter_kind == sim::emitter_type::phosphorescence);
+    REQUIRE(eml.material.lambda_em_nm == Approx(514.0).margin(1.0));
+    REQUIRE(eml.material.plqy == Approx(0.95).margin(0.01));
+    REQUIRE(eml.material.delta_est_ev == Approx(0.0).margin(1e-6));
+    // Host transport/electronic levels preserved from CBP (not exciplex formula).
+    REQUIRE(eml.material.homo_ev == Approx(-6.00).margin(1e-3));
+    REQUIRE(eml.material.lumo_ev == Approx(-2.60).margin(1e-3));
+
+    sim::dd_config dd_cfg{};
+    dd_cfg.v_end_v  = 5.5;
+    dd_cfg.v_step_v = 0.25;
+    sim::oled_simulator engine;
+    const auto res = engine.run_full_simulation(b.stack, dd_cfg);
+    REQUIRE(res.success);
+    REQUIRE(res.exciton.k_risc_inv_s == Approx(0.0).margin(1e-12));
+    REQUIRE(res.eqe_max_percent > 10.0);
+  }
+
+  SECTION("Single-component 4CzIPN EML + Mg:Ag (100 nm) cathode") {
+    const auto b = sim::json_literature_provider::parse_stack_string(
+        "ITO/TAPC (30 nm)/4CzIPN (20 nm)/PO-T2T (40 nm)/Mg:Ag (100 nm)",
+        "Neat4CzIPN_MgAg", prior_lib);
+    REQUIRE(b.stack.layers.size() == 3U);
+    int eml_cnt = 0;
+    for (const auto &l : b.stack.layers) {
+      if (l.is_emitting) {
+        ++eml_cnt;
+      }
+    }
+    REQUIRE(eml_cnt == 1);
+    REQUIRE(b.stack.layers[1].label == "4CzIPN");
+    REQUIRE(b.stack.layers[1].is_emitting);
+    REQUIRE(b.stack.layers[1].role == sim::layer_role::eml);
+    REQUIRE(b.stack.cathode_work_func_ev == Approx(-3.70).margin(0.05));
+    REQUIRE(b.stack.cathode_thickness_nm == Approx(100.0).margin(1e-6));
+    REQUIRE(b.stack.cathode_k > 3.0);
+
+    sim::dd_config dd_cfg{};
+    dd_cfg.v_end_v  = 5.5;
+    dd_cfg.v_step_v = 0.25;
+    sim::oled_simulator engine;
+    const auto res = engine.run_full_simulation(b.stack, dd_cfg);
+    REQUIRE(res.success);
+    REQUIRE(res.eqe_max_percent > 10.0);
+    REQUIRE(res.eqe_max_percent < 35.0);
+  }
+
+  SECTION("Unicode U+212B Angstrom, nested modifier parens, conc prefix, "
+          "FTO/Ca electrodes, PEDOT:PSS lit override, and deterministic blend lit") {
+    // U+212B Angstrom sign (UTF-8: 0xE2 0x84 0xAB) -> 10 A == 1.0 nm LiF EIL.
+    const std::string stack_ang =
+        "FTO/PEDOT:PSS (30 nm (nominal))/5 wt% 4CzIPN (20 nm)/TPBi (40 nm)/"
+        "LiF (10 \xE2\x84\xAB)/Ca (100 nm)";
+    std::unordered_map<std::string, sim::material_params> lit_mats;
+    sim::material_params ped_override = *prior_lib.lookup("PEDOT:PSS");
+    ped_override.work_function_ev     = -5.25;
+    ped_override.homo_ev              = -5.25;
+    ped_override.provenance           = "literature+lit_homo";
+    lit_mats["PEDOT:PSS"]             = ped_override;
+
+    const auto b = sim::json_literature_provider::parse_stack_string(
+        stack_ang, "UnicodeAndOverrides", prior_lib, lit_mats);
+    REQUIRE(b.stack.layers.size() == 3U);
+    REQUIRE(b.stack.layers[0].label == "PEDOT:PSS");
+    REQUIRE(b.stack.layers[0].role == sim::layer_role::hil);
+    REQUIRE(b.stack.layers[0].thickness_nm == Approx(30.0).margin(1e-6));
+    REQUIRE(b.stack.layers[0].material.homo_ev == Approx(-5.25).margin(1e-6));
+    REQUIRE(b.stack.layers[1].label == "4CzIPN");
+    REQUIRE(b.stack.layers[1].is_emitting);
+    REQUIRE(b.stack.layers[1].material.doping_wt_percent == Approx(5.0));
+    REQUIRE(b.stack.cathode_work_func_ev == Approx(-2.90).margin(0.05));
+
+    // Deterministic blend lit_materials matching: Ir(ppy)3 inside CBP:Ir(ppy)3
+    // with priority exact full blend > guest component > host ignored.
+    std::unordered_map<std::string, sim::material_params> blend_lit;
+    sim::material_params ir_lit = *prior_lib.lookup("Ir(ppy)3");
+    ir_lit.lambda_em_nm         = 518.0;
+    ir_lit.plqy                 = 0.91;
+    ir_lit.provenance           = "literature+lit_lambda+lit_plqy";
+    blend_lit["Ir(ppy)3"]       = ir_lit;
+
+    sim::material_params cbp_lit = *prior_lib.lookup("CBP");
+    cbp_lit.lambda_em_nm         = 390.0;
+    cbp_lit.provenance           = "literature+lit_lambda";
+    blend_lit["CBP"]             = cbp_lit;
+
+    const auto b2 = sim::json_literature_provider::parse_stack_string(
+        "ITO/TAPC (30 nm)/CBP:Ir(ppy)3 (20 nm)/TPBi (40 nm)/LiF (1 nm)/Al (100 nm)",
+        "BlendLitPriority", prior_lib, blend_lit);
+    REQUIRE(b2.stack.layers[1].material.lambda_em_nm == Approx(518.0).margin(1e-4));
+    REQUIRE(b2.stack.layers[1].material.plqy == Approx(0.91).margin(1e-4));
+  }
+}
+
+TEST_CASE("Literature JSON handles multi-sample_ids without EML overwrite, "
+          "null string fields, eV/meV FWHM conversion, and EQE luminance vs current",
+          "[io][jsonprovider][regression]") {
+  const std::filesystem::path prior_path =
+      std::filesystem::path(OLED_SIM_SOURCE_DIR) / "config" /
+      "prior_materials.json";
+  sim::prior_material_library prior_lib;
+  std::string err;
+  REQUIRE(prior_lib.load_from_file(prior_path.string(), &err));
+
+  const auto tmp_path = std::filesystem::temp_directory_path() /
+                        "oled_sim_regression_lit_test.json";
+  scoped_temp_file guard(tmp_path);
+
+  const std::string json_payload = R"JSON({
+    "data": {
+      "materials": [
+        {
+          "sample_id": "s_eml",
+          "sample_name": "4CzIPN",
+          "properties": {
+            "lambda_em": [{"value": 510, "unit": "nm", "conditions": null}],
+            "FWHM": [{"value": 0.25, "unit": "eV", "conditions": "PL film"}],
+            "PLQY": [{"value": 92, "unit": "%", "conditions": null}],
+            "deltaEST": [{"value": 80, "unit": "meV", "conditions": null}]
+          }
+        },
+        {
+          "sample_id": "s_htl",
+          "sample_name": "TAPC",
+          "properties": {
+            "HOMO": [{"value": -5.45, "unit": "eV", "conditions": "UPS"}],
+            "lambda_em": [{"value": 385, "unit": "nm", "conditions": "solution PL"}],
+            "PLQY": [{"value": 15, "unit": "%", "conditions": null}]
+          }
+        },
+        {
+          "sample_id": "s_host",
+          "sample_name": "CBP",
+          "properties": {
+            "HOMO": [{"value": -6.05, "unit": "eV", "conditions": "UPS"}],
+            "lambda_em": [{"value": 395, "unit": "nm", "conditions": "host PL"}],
+            "PLQY": [{"value": 40, "unit": "%", "conditions": null}]
+          }
+        },
+        {
+          "sample_id": "s_mev",
+          "sample_name": "NarrowEmitter",
+          "properties": {
+            "lambda_em": [{"value": 460, "unit": "nm", "conditions": null}],
+            "FWHM": [{"value": 120, "unit": "meV", "conditions": null}],
+            "PLQY": [{"value": 0.90, "unit": null, "conditions": null}]
+          }
+        },
+        {
+          "sample_id": "s_unknown_lam",
+          "sample_name": "MysteryEmitter",
+          "properties": {
+            "HOMO": null,
+            "FWHM": [{"value": 0.15, "unit": "eV", "conditions": null}]
+          }
+        },
+        {
+          "sample_id": null,
+          "sample_name": null,
+          "properties": {}
+        }
+      ],
+      "devices": [
+        {
+          "label": "DevMultiSample",
+          "sample_ids": ["s_eml", "s_htl", "s_host"],
+          "stack": [{"value": "ITO/TAPC (30 nm)/CBP:4CzIPN (20 nm)/TPBi (40 nm)/LiF (1 nm)/Al (100 nm)"}],
+          "Von": [{"value": 2.9, "unit": null, "conditions": null}],
+          "CIE": [{"value": [0.28, 0.56], "evidence": null}],
+          "EQE": [
+            {"value": 22.5, "unit": "%", "conditions": "maximum EQE"},
+            {"value": 18.4, "unit": "%", "conditions": "at 1,000 cd/m2"},
+            {"value": 4.2, "unit": "%", "conditions": "at 1000 mA/cm2"},
+            {"value": 9.1, "unit": "%", "conditions": "at 10,000 cd/m2"}
+          ]
+        },
+        {
+          "label": "DevCurrOnly1000",
+          "sample_ids": ["s_mev"],
+          "stack": [{"value": "ITO/TAPC (30 nm)/CBP:NarrowEmitter (20 nm)/TPBi (40 nm)/LiF (1 nm)/Al (100 nm)"}],
+          "EQE": [
+            {"value": 25.0, "unit": "%", "conditions": "peak EQE"},
+            {"value": 5.5, "unit": "%", "conditions": "at 1000 mA/cm2"}
+          ]
+        },
+        {
+          "label": "DevNit1000AndUnknownFwhm",
+          "sample_ids": ["s_unknown_lam"],
+          "stack": [{"value": "ITO/TAPC (30 nm)/CBP:MysteryEmitter (20 nm)/TPBi (40 nm)/LiF (1 nm)/Al (100 nm)"}],
+          "CIE": [{"value": null, "evidence": null}],
+          "EQE": [
+            {"value": 16.0, "unit": null, "conditions": "at 1,000 nit"}
+          ]
+        }
+      ]
+    }
+  })JSON";
+
+  {
+    std::ofstream ofs(tmp_path);
+    REQUIRE(ofs.is_open());
+    ofs << json_payload;
+  }
+
+  sim::json_literature_provider prov(tmp_path.string(), prior_lib);
+
+  // 1. Multi-sample_ids + null fields + eV FWHM + comma 1,000 cd/m2 vs 1000 mA/cm2.
+  const auto dev1 = prov.load_device("DevMultiSample");
+  REQUIRE(dev1.has_value());
+  REQUIRE(dev1->stack.layers.size() == 3U);
+  // TAPC HTL received its own UPS HOMO overlay (-5.45 eV).
+  REQUIRE(dev1->stack.layers[0].material.homo_ev == Approx(-5.45).margin(1e-4));
+  // EML emission was NOT overwritten by TAPC (385 nm) or CBP (395 nm).
+  const auto &eml1 = dev1->stack.layers[1];
+  REQUIRE(eml1.is_emitting);
+  REQUIRE(eml1.material.lambda_em_nm == Approx(510.0).margin(1e-3));
+  REQUIRE(eml1.material.plqy == Approx(0.92).margin(1e-3));
+  REQUIRE(eml1.material.delta_est_ev == Approx(0.08).margin(1e-4));
+  // EML host HOMO came from CBP (-6.05 eV), NOT overwritten by TAPC (-5.45 eV).
+  REQUIRE(eml1.material.homo_ev == Approx(-6.05).margin(1e-3));
+  // FWHM = 0.25 eV at 510 nm -> 0.25 * 510^2 / 1239.841984 = 52.446 nm.
+  const double expected_fwhm_ev = (0.25 * 510.0 * 510.0) / 1239.841984;
+  REQUIRE(eml1.material.fwhm_nm == Approx(expected_fwhm_ev).margin(0.1));
+  // EQE @ 1,000 cd/m2 == 18.4% (NOT 4.2% from 1000 mA/cm2 and NOT 9.1% from 10,000 cd/m2).
+  REQUIRE(dev1->target.eqe_max_exp_pct == Approx(22.5).margin(1e-4));
+  REQUIRE(dev1->target.eqe_1000_exp_pct == Approx(18.4).margin(1e-4));
+  REQUIRE(dev1->target.von_exp_v == Approx(2.9).margin(1e-4));
+
+  // 2. meV FWHM conversion & EQE @ 1000 mA/cm2 strictly ignored for eqe_1000_exp_pct.
+  const auto dev2 = prov.load_device("DevCurrOnly1000");
+  REQUIRE(dev2.has_value());
+  const double expected_fwhm_mev = (0.12 * 460.0 * 460.0) / 1239.841984;
+  REQUIRE(dev2->stack.layers[1].material.fwhm_nm ==
+          Approx(expected_fwhm_mev).margin(0.1));
+  REQUIRE(dev2->target.eqe_max_exp_pct == Approx(25.0).margin(1e-4));
+  REQUIRE(dev2->target.eqe_1000_exp_pct < 0.0); // Unassigned!
+
+  // 3. "1,000 nit" accepted; unknown lambda_em energy-unit FWHM skipped (never 0.15 nm).
+  const auto dev3 = prov.load_device("DevNit1000AndUnknownFwhm");
+  REQUIRE(dev3.has_value());
+  REQUIRE(dev3->target.eqe_1000_exp_pct == Approx(16.0).margin(1e-4));
+  REQUIRE(dev3->stack.layers[1].material.fwhm_nm > 10.0);
+  REQUIRE(!dev3->warnings.empty());
+}
+
+TEST_CASE("High-barrier EIL-free device achieves tight current conservation, "
+          "reverse sweep returns v_end_v state, and cancellation reports clear message",
+          "[solver][drift_diffusion][regression]") {
+  const std::filesystem::path prior_path =
+      std::filesystem::path(OLED_SIM_SOURCE_DIR) / "config" /
+      "prior_materials.json";
+  sim::prior_material_library prior_lib;
+  std::string err;
+  REQUIRE(prior_lib.load_from_file(prior_path.string(), &err));
+
+  SECTION("High-barrier EIL-free ITO/TAPC/CBP:4CzIPN/TPBi/Al at 4 V") {
+    const auto b = sim::json_literature_provider::parse_stack_string(
+        "ITO/TAPC (40 nm)/CBP:4CzIPN (20 nm)/TPBi (40 nm)/Al (100 nm)",
+        "EILFreeHighBarrier", prior_lib);
+    sim::dd_config dd_cfg{};
+    dd_cfg.v_start_v = 0.0;
+    dd_cfg.v_end_v   = 4.0;
+    dd_cfg.v_step_v  = 0.2;
+
+    sim::oled_simulator engine;
+    const auto sim_res = engine.run_full_simulation(b.stack, dd_cfg);
+    REQUIRE(sim_res.success);
+    REQUIRE(sim_res.electrical.status == sim::solver_status::converged);
+    REQUIRE(sim_res.electrical.final_state.j_conservation_err < 1.0e-3);
+    REQUIRE(!sim_res.exciton.reached_1000_cd_m2);
+    REQUIRE(!sim_res.warnings.empty());
+  }
+
+  SECTION("Reverse voltage sweeps return final_state at cfg.v_end_v") {
+    const auto st = make_three_layer_oled_stack();
+    sim::drift_diffusion_solver dd_solver;
+
+    // Non-divisor step (0.6 V) forces explicit pinning at v_end_v = 2.0 V.
+    sim::dd_config rev_cfg{};
+    rev_cfg.v_start_v = 5.0;
+    rev_cfg.v_end_v   = 2.0;
+    rev_cfg.v_step_v  = 0.6;
+    const auto rev    = dd_solver.solve_jv_curve(st, rev_cfg);
+    REQUIRE(rev.status == sim::solver_status::converged);
+    REQUIRE(rev.final_state.voltage_v == Approx(2.0).margin(1e-6));
+
+    // Reverse sweep down to 0 V returns equilibrium state at 0.0 V.
+    sim::dd_config rev0_cfg{};
+    rev0_cfg.v_start_v = 4.0;
+    rev0_cfg.v_end_v   = 0.0;
+    rev0_cfg.v_step_v  = 0.5;
+    const auto rev0    = dd_solver.solve_jv_curve(st, rev0_cfg);
+    REQUIRE(rev0.status == sim::solver_status::converged);
+    REQUIRE(rev0.final_state.voltage_v == Approx(0.0).margin(1e-9));
+  }
+
+  SECTION("Cancellation returns solver_status::cancelled with explicit message") {
+    const auto st = make_three_layer_oled_stack();
+    sim::drift_diffusion_solver dd_solver;
+
+    // 1. Pre-cancelled via raw cancel_flag before equilibrium solve.
+    sim::base::cancel_token tok1;
+    tok1.request_cancel();
+    sim::dd_config cfg1{};
+    cfg1.v_end_v     = 4.0;
+    cfg1.cancel_flag = tok1.raw_flag();
+    const auto r1    = dd_solver.solve_jv_curve(st, cfg1);
+    REQUIRE(r1.status == sim::solver_status::cancelled);
+    REQUIRE(r1.message == "Simulation cancelled");
+
+    // 2. Cancelled via shared cancel_flag_owner (lifetime-safe ownership).
+    sim::dd_config cfg2{};
+    cfg2.v_end_v = 4.0;
+    {
+      sim::base::cancel_token tok2;
+      cfg2.cancel_flag_owner = tok2.shared_flag();
+      cfg2.cancel_flag       = cfg2.cancel_flag_owner.get();
+      tok2.request_cancel();
+    } // tok2 destroyed here; cancel_flag_owner keeps atomic alive!
+    const auto r2 = dd_solver.solve_jv_curve(st, cfg2);
+    REQUIRE(r2.status == sim::solver_status::cancelled);
+    REQUIRE(r2.message == "Simulation cancelled");
+  }
 }

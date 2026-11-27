@@ -1,6 +1,7 @@
 #include "io/stackparser.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -41,8 +42,9 @@ std::vector<std::string> split_stack_tokens(const std::string &stack_str) {
   return tokens;
 }
 
-// Strips ONLY modifier parentheses (thickness nm/A, wt%, vol%, ratios 1:1),
-// strictly preserving chemical ligand groups like Ir(MDQ)2(acac) and Ir(ppy)3.
+// Strips ONLY modifier parentheses (thickness nm/A, wt%, vol%, ratios 1:1)
+// using parenthesis nesting depth matching, strictly preserving chemical
+// ligand groups like Ir(MDQ)2(acac) and Ir(ppy)3.
 std::string strip_modifier_parens(const std::string &raw, double &wt_pct_out) {
   static const std::regex k_wt_re(R"(([\d\.]+)\s*wt\s*%)", std::regex::icase);
   static const std::regex k_num_unit_re(R"(^\s*[\d\.]+\s*(a|nm|um)?\s*$)");
@@ -57,7 +59,19 @@ std::string strip_modifier_parens(const std::string &raw, double &wt_pct_out) {
   out.reserve(raw.size());
   for (std::size_t i = 0; i < raw.size();) {
     if (raw[i] == '(') {
-      const auto close = raw.find(')', i + 1U);
+      std::size_t close = std::string::npos;
+      int depth         = 1;
+      for (std::size_t j = i + 1U; j < raw.size(); ++j) {
+        if (raw[j] == '(') {
+          ++depth;
+        } else if (raw[j] == ')') {
+          --depth;
+          if (depth == 0) {
+            close = j;
+            break;
+          }
+        }
+      }
       if (close != std::string::npos) {
         const std::string inner = raw.substr(i + 1U, close - i - 1U);
         const std::string low   = to_lower_ascii(inner);
@@ -114,6 +128,95 @@ std::string strip_leading_conc_prefix(const std::string &comp,
   return trim_ws(comp);
 }
 
+bool has_ascii_word(const std::string &haystack, const std::string &word) {
+  std::size_t pos = haystack.find(word);
+  while (pos != std::string::npos) {
+    const bool left_ok =
+        (pos == 0U ||
+         !std::isalnum(static_cast<unsigned char>(haystack[pos - 1U])));
+    const std::size_t end = pos + word.size();
+    const bool right_ok =
+        (end >= haystack.size() ||
+         !std::isalnum(static_cast<unsigned char>(haystack[end])));
+    if (left_ok && right_ok) {
+      return true;
+    }
+    pos = haystack.find(word, pos + 1U);
+  }
+  return false;
+}
+
+struct electrode_defaults {
+  const char *canonical_name;
+  double work_function_ev;
+  double n;
+  double k;
+};
+
+std::optional<electrode_defaults> detect_anode(const std::string &low_name,
+                                               const std::string &norm_key) {
+  if (norm_key == "ito" || has_ascii_word(low_name, "ito")) {
+    return electrode_defaults{"ITO", -4.80, 1.85, 0.008};
+  }
+  if (norm_key == "fto" || has_ascii_word(low_name, "fto")) {
+    return electrode_defaults{"FTO", -4.70, 1.95, 0.008};
+  }
+  if (norm_key == "izo" || has_ascii_word(low_name, "izo")) {
+    return electrode_defaults{"IZO", -4.90, 2.00, 0.010};
+  }
+  return std::nullopt;
+}
+
+std::optional<electrode_defaults> detect_cathode(const std::string &mat_name,
+                                                 const std::string &norm_key) {
+  if (norm_key == "al" || norm_key == "aluminum" || norm_key == "aluminium") {
+    return electrode_defaults{"Al", -4.25, 0.85, 6.20};
+  }
+  if (norm_key == "ag" || norm_key == "silver") {
+    return electrode_defaults{"Ag", -4.30, 0.13, 3.10};
+  }
+  if (norm_key == "au" || norm_key == "gold") {
+    return electrode_defaults{"Au", -5.10, 0.62, 2.08};
+  }
+  if (norm_key == "mgag" || norm_key == "agmg") {
+    return electrode_defaults{"Mg:Ag", -3.70, 0.35, 4.50};
+  }
+  if (norm_key == "mg" || norm_key == "magnesium") {
+    return electrode_defaults{"Mg", -3.66, 0.40, 4.80};
+  }
+  if (norm_key == "ca" || norm_key == "calcium") {
+    return electrode_defaults{"Ca", -2.90, 0.35, 2.30};
+  }
+  if (norm_key == "ba" || norm_key == "barium") {
+    return electrode_defaults{"Ba", -2.70, 0.90, 2.10};
+  }
+  if (norm_key == "yb" || norm_key == "ytterbium") {
+    return electrode_defaults{"Yb", -2.60, 1.15, 2.40};
+  }
+  // Composite alloy cathode with concentration prefix (e.g. "Mg:10% Ag").
+  if (mat_name.find(':') != std::string::npos) {
+    std::vector<std::string> parts;
+    std::stringstream cs(mat_name);
+    std::string part;
+    while (std::getline(cs, part, ':')) {
+      double dummy          = 0.0;
+      const std::string cln = strip_leading_conc_prefix(part, dummy);
+      if (!cln.empty()) {
+        parts.push_back(prior_material_library::normalize_key(cln));
+      }
+    }
+    if (parts.size() == 2U && ((parts[0] == "mg" && parts[1] == "ag") ||
+                               (parts[0] == "ag" && parts[1] == "mg"))) {
+      return electrode_defaults{"Mg:Ag", -3.70, 0.35, 4.50};
+    }
+  }
+  return std::nullopt;
+}
+
+bool is_low_wf_cathode_interlayer(const std::string &norm_key) {
+  return norm_key == "ca" || norm_key == "ba" || norm_key == "yb";
+}
+
 bool is_n_dopant_name(const std::string &low_norm) {
   return low_norm == "lih" || low_norm == "liq" || low_norm == "lif" ||
          low_norm == "cs2co3" || low_norm == "csf" || low_norm == "cs" ||
@@ -124,6 +227,26 @@ bool is_p_dopant_name(const std::string &low_norm) {
   return low_norm == "moo3" || low_norm == "moox" || low_norm == "f4tcnq" ||
          low_norm == "hatcn" || low_norm == "wo3" || low_norm == "reo3" ||
          low_norm == "ndp9";
+}
+
+bool is_emitting_guest_material(const material_params &m) noexcept {
+  if (m.role == layer_role::eml) {
+    return true;
+  }
+  if (m.role == layer_role::unknown) {
+    return m.provenance.find("lit_lambda") != std::string::npos ||
+           m.provenance.find("lit_plqy") != std::string::npos ||
+           m.provenance.find("lit_dest") != std::string::npos;
+  }
+  return false;
+}
+
+bool is_non_emitting_role(layer_role r) noexcept {
+  return r == layer_role::anode || r == layer_role::hil ||
+         r == layer_role::htl || r == layer_role::ebl ||
+         r == layer_role::host || r == layer_role::hbl ||
+         r == layer_role::etl || r == layer_role::eil ||
+         r == layer_role::cathode;
 }
 
 } // namespace
@@ -140,60 +263,132 @@ assembled_device_bundle parse_device_stack(
   const std::vector<std::string> tokens = split_stack_tokens(norm_stack);
   bool has_eil_modifier                 = false;
 
-  auto find_mat =
+  // Deterministic sorted view over lit_materials to avoid unordered_map order
+  // ambiguity across platforms and runs.
+  struct lit_entry {
+    std::string norm_key;
+    std::string raw_key;
+    const material_params *params = nullptr;
+  };
+  std::vector<lit_entry> sorted_lit;
+  sorted_lit.reserve(lit_materials.size());
+  for (const auto &kv : lit_materials) {
+    sorted_lit.push_back({prior_material_library::normalize_key(kv.first),
+                          kv.first, &kv.second});
+  }
+  std::sort(sorted_lit.begin(), sorted_lit.end(),
+            [](const lit_entry &a, const lit_entry &b) {
+              if (a.norm_key != b.norm_key) {
+                return a.norm_key < b.norm_key;
+              }
+              return a.raw_key < b.raw_key;
+            });
+
+  auto find_lit_exact =
       [&](const std::string &name) -> std::optional<material_params> {
     const std::string norm = prior_material_library::normalize_key(name);
-    for (const auto &kv : lit_materials) {
-      if (prior_material_library::normalize_key(kv.first) == norm) {
-        return kv.second;
+    for (const auto &entry : sorted_lit) {
+      if (entry.norm_key == norm) {
+        return *entry.params;
       }
+    }
+    return std::nullopt;
+  };
+
+  auto find_mat =
+      [&](const std::string &name) -> std::optional<material_params> {
+    if (auto lit = find_lit_exact(name)) {
+      return lit;
     }
     return prior_lib.lookup(name);
   };
 
   for (std::size_t idx = 0; idx < tokens.size(); ++idx) {
-    const std::string &raw     = tokens[idx];
-    const auto thick_opt       = parse_thickness_nm(raw);
-    const double thick_nm      = thick_opt.value_or(20.0);
-    double wt_pct              = 0.0;
-    const std::string mat_name = strip_modifier_parens(raw, wt_pct);
-    const std::string low_name = to_lower_ascii(mat_name);
-    const std::string norm_key =
+    const std::string &raw      = tokens[idx];
+    const auto thick_opt        = parse_thickness_nm(raw);
+    const double thick_nm       = thick_opt.value_or(20.0);
+    double wt_pct               = 0.0;
+    const std::string stripped  = strip_modifier_parens(raw, wt_pct);
+    const std::string mat_name  = strip_leading_conc_prefix(stripped, wt_pct);
+    const std::string low_name  = to_lower_ascii(mat_name);
+    const std::string norm_key  =
         prior_material_library::normalize_key(mat_name);
 
-    // 1. Anode detection.
-    if (idx == 0U &&
-        (low_name == "ito" || low_name.find("ito") != std::string::npos)) {
-      if (auto p = prior_lib.lookup("ITO")) {
-        bundle.stack.anode_work_func_ev =
-            (p->work_function_ev != 0.0) ? p->work_function_ev : p->homo_ev;
-        bundle.stack.anode_n = p->refractive_index_n;
-        bundle.stack.anode_k = p->extinction_coeff_k;
-      }
-      if (thick_opt.has_value()) {
-        bundle.stack.anode_thickness_nm = *thick_opt;
-      }
-      continue;
-    }
-
-    // 2. Cathode detection.
-    if (idx + 1U == tokens.size() &&
-        (low_name == "al" || low_name == "ag" || low_name == "au")) {
-      if (auto p = prior_lib.lookup(mat_name)) {
-        if (!has_eil_modifier) {
-          bundle.stack.cathode_work_func_ev =
+    // 1. Anode detection (ITO, FTO, IZO).
+    if (idx == 0U) {
+      if (auto anode = detect_anode(low_name, norm_key)) {
+        if (auto p = prior_lib.lookup(anode->canonical_name)) {
+          bundle.stack.anode_work_func_ev =
               (p->work_function_ev != 0.0) ? p->work_function_ev : p->homo_ev;
+          bundle.stack.anode_n = p->refractive_index_n;
+          bundle.stack.anode_k = p->extinction_coeff_k;
+        } else {
+          bundle.stack.anode_work_func_ev = anode->work_function_ev;
+          bundle.stack.anode_n            = anode->n;
+          bundle.stack.anode_k            = anode->k;
         }
-        bundle.stack.cathode_n = p->refractive_index_n;
-        bundle.stack.cathode_k = p->extinction_coeff_k;
+        if (thick_opt.has_value()) {
+          bundle.stack.anode_thickness_nm = *thick_opt;
+        }
+        continue;
       }
-      if (thick_opt.has_value()) {
-        bundle.stack.cathode_thickness_nm = *thick_opt;
-      }
-      continue;
     }
 
-    // 3. Ultrathin tunneling EIL (Liq / LiF <= 3.5 nm).
+    // 2. Terminal cathode detection (Al, Ag, Au, Mg:Ag, Ca, Ba, Yb, Mg).
+    if (idx + 1U == tokens.size()) {
+      if (auto cath = detect_cathode(mat_name, norm_key)) {
+        auto p = prior_lib.lookup(cath->canonical_name);
+        if (!p.has_value()) {
+          p = prior_lib.lookup(mat_name);
+        }
+        if (p.has_value()) {
+          if (!has_eil_modifier) {
+            bundle.stack.cathode_work_func_ev =
+                (p->work_function_ev != 0.0) ? p->work_function_ev : p->homo_ev;
+          }
+          bundle.stack.cathode_n = p->refractive_index_n;
+          bundle.stack.cathode_k = p->extinction_coeff_k;
+        } else {
+          if (!has_eil_modifier) {
+            bundle.stack.cathode_work_func_ev = cath->work_function_ev;
+          }
+          bundle.stack.cathode_n = cath->n;
+          bundle.stack.cathode_k = cath->k;
+        }
+        if (thick_opt.has_value()) {
+          bundle.stack.cathode_thickness_nm = *thick_opt;
+        }
+        continue;
+      }
+    }
+
+    // 2b. Low-WF metallic cathode interlayer immediately preceding a terminal
+    //     cathode (e.g. Ca (5 nm)/Al (100 nm) or Yb (2 nm)/Ag (100 nm)).
+    if (idx + 2U == tokens.size() && is_low_wf_cathode_interlayer(norm_key)) {
+      double next_wt = 0.0;
+      const std::string next_name = strip_leading_conc_prefix(
+          strip_modifier_parens(tokens[idx + 1U], next_wt), next_wt);
+      const std::string next_norm =
+          prior_material_library::normalize_key(next_name);
+      if (detect_cathode(next_name, next_norm).has_value()) {
+        const auto cath = detect_cathode(mat_name, norm_key);
+        double wf       = cath->work_function_ev;
+        if (auto p = prior_lib.lookup(cath->canonical_name)) {
+          if (p->work_function_ev != 0.0) {
+            wf = p->work_function_ev;
+          }
+        }
+        bundle.stack.cathode_work_func_ev = wf;
+        has_eil_modifier                  = true;
+        std::string msg = "Folded low-work-function cathode interlayer '";
+        msg += mat_name;
+        msg += "' into cathode effective work function";
+        bundle.warnings.push_back(std::move(msg));
+        continue;
+      }
+    }
+
+    // 3. Ultrathin tunneling EIL (Liq / LiF / Cs2CO3 <= 3.5 nm).
     if ((norm_key == "liq" || norm_key == "lif" || norm_key == "cs2co3") &&
         thick_nm <= 3.5) {
       double wf = -2.90;
@@ -241,13 +436,43 @@ assembled_device_bundle parse_device_stack(
     layer.thickness_nm               = thick_nm;
     layer.material.doping_wt_percent = wt_pct;
 
-    // 5. Look up FULL mat_name in prior_lib before splitting on ':' so known
-    //    compounds like PEDOT:PSS resolve as HIL while blends still merge.
+    // 5. Direct material lookup before splitting on ':' so known colon-named
+    //    compounds like PEDOT:PSS resolve directly (honoring lit_materials
+    //    overrides first), while genuine blends still enter effective-medium
+    //    assembly below.
     const bool has_colon = (mat_name.find(':') != std::string::npos);
-    if (auto direct =
-            has_colon ? prior_lib.lookup(mat_name) : find_mat(mat_name)) {
+    std::optional<material_params> direct;
+    if (!has_colon) {
+      direct = find_mat(mat_name);
+    } else if (auto prior_direct = prior_lib.lookup(mat_name)) {
+      if (auto lit_direct = find_lit_exact(mat_name)) {
+        direct = *lit_direct;
+        if (direct->role == layer_role::unknown) {
+          direct->role = prior_direct->role;
+        }
+        if (direct->work_function_ev == 0.0) {
+          direct->work_function_ev = prior_direct->work_function_ev;
+        }
+      } else {
+        direct = *prior_direct;
+      }
+    } else if (auto lit_direct = find_lit_exact(mat_name);
+               lit_direct.has_value() &&
+               lit_direct->role != layer_role::unknown &&
+               lit_direct->role != layer_role::eml &&
+               lit_direct->role != layer_role::host) {
+      direct = *lit_direct;
+    }
+
+    if (direct.has_value()) {
       layer.material = *direct;
-      layer.role     = direct->role;
+      if (wt_pct > 0.0) {
+        layer.material.doping_wt_percent = wt_pct;
+      }
+      layer.role = direct->role;
+      if (layer.role == layer_role::eml) {
+        layer.is_emitting = true;
+      }
       if (layer.role == layer_role::hil && direct->work_function_ev != 0.0) {
         bundle.stack.anode_work_func_ev = direct->work_function_ev;
       }
@@ -314,59 +539,106 @@ assembled_device_bundle parse_device_stack(
         eff.doping_wt_percent = wt_pct;
         eff.provenance        = "blend_effective_medium";
 
-        double comp_wt        = wt_pct;
+        double comp_wt = wt_pct;
+        std::vector<std::string> clean_comps;
+        std::vector<std::string> comp_keys;
+        clean_comps.reserve(comps.size());
+        comp_keys.reserve(comps.size());
+        for (const auto &c : comps) {
+          const std::string cln = strip_leading_conc_prefix(c, comp_wt);
+          clean_comps.push_back(cln);
+          comp_keys.push_back(prior_material_library::normalize_key(cln));
+        }
+
         std::optional<material_params> m0;
         std::optional<material_params> m1;
         std::optional<material_params> dopant_m;
-        if (!comps.empty()) {
-          m0 = find_mat(strip_leading_conc_prefix(comps[0], comp_wt));
+        if (!clean_comps.empty()) {
+          m0 = find_mat(clean_comps[0]);
         }
-        if (comps.size() >= 2U) {
-          m1 = find_mat(strip_leading_conc_prefix(comps[1], comp_wt));
+        if (clean_comps.size() >= 2U) {
+          m1 = find_mat(clean_comps[1]);
         }
-        if (comps.size() >= 3U) {
-          const std::string dop_name =
-              strip_leading_conc_prefix(comps[2], comp_wt);
-          dopant_m = find_mat(dop_name);
+        if (clean_comps.size() >= 3U) {
+          dopant_m = find_mat(clean_comps[2]);
           if (!dopant_m.has_value()) {
             std::string msg = "Emitter dopant '";
-            msg += dop_name;
+            msg += clean_comps[2];
             msg += "' in '";
             msg += mat_name;
             msg += "' not found in prior or literature library";
             bundle.warnings.push_back(std::move(msg));
-            bundle.imputed_fields.push_back(dop_name + ":dopant_missing");
+            bundle.imputed_fields.push_back(clean_comps[2] + ":dopant_missing");
           }
         }
         eff.doping_wt_percent = comp_wt;
 
+        std::string guest_key;
+        if (comp_keys.size() >= 3U) {
+          guest_key = comp_keys[2];
+        }
+
         if (m0 && m1) {
-          const auto &donor_m       = (m0->homo_ev >= m1->homo_ev) ? *m0 : *m1;
-          const auto &acceptor_m    = (m0->lumo_ev <= m1->lumo_ev) ? *m0 : *m1;
-          eff.homo_ev               = donor_m.homo_ev;
-          eff.lumo_ev               = acceptor_m.lumo_ev;
-          eff.mu_h_m2_vs            = 0.5 * donor_m.mu_h_m2_vs;
-          eff.mu_e_m2_vs            = 0.5 * acceptor_m.mu_e_m2_vs;
-          eff.pf_beta_h             = donor_m.pf_beta_h;
-          eff.pf_beta_e             = acceptor_m.pf_beta_e;
-          eff.relative_permittivity = 0.5 * (donor_m.relative_permittivity +
-                                             acceptor_m.relative_permittivity);
-          eff.refractive_index_n    = 0.5 * (donor_m.refractive_index_n +
-                                          acceptor_m.refractive_index_n);
-          eff.langevin_prefactor    = 0.20;
-          eff.delta_est_ev          = 0.03;
-          eff.emitter_kind          = emitter_type::tadf;
-          const double e_ex =
-              std::clamp((eff.lumo_ev - eff.homo_ev) + 0.05, 1.85, 2.95);
-          eff.lambda_em_nm = 1239.841984 / e_ex;
-          eff.t1_ev        = std::min(donor_m.t1_ev, acceptor_m.t1_ev);
+          const bool m0_em = is_emitting_guest_material(*m0);
+          const bool m1_em = is_emitting_guest_material(*m1);
+          if (clean_comps.size() == 2U && (m0_em || m1_em)) {
+            // Standard 2-component Host:Guest emitting layer: preserve host
+            // transport/electronic matrix and guest photophysics (never force
+            // the bimolecular TADF exciplex gap formula).
+            const material_params &host_m  = m1_em ? *m0 : *m1;
+            const material_params &guest_m = m1_em ? *m1 : *m0;
+            guest_key                      = m1_em ? comp_keys[1] : comp_keys[0];
+
+            eff                         = host_m;
+            eff.name                    = mat_name;
+            eff.role                    = layer_role::eml;
+            eff.doping_wt_percent       = comp_wt;
+            eff.emitter_kind            = guest_m.emitter_kind;
+            eff.lambda_em_nm            = guest_m.lambda_em_nm;
+            eff.fwhm_nm                 = guest_m.fwhm_nm;
+            eff.plqy                    = guest_m.plqy;
+            eff.t1_ev                   = guest_m.t1_ev;
+            eff.delta_est_ev            = guest_m.delta_est_ev;
+            eff.dipole_horizontal_ratio = guest_m.dipole_horizontal_ratio;
+            eff.provenance              = "host_guest_effective_medium";
+          } else {
+            // Bimolecular donor:acceptor exciplex blend (or co-host exciplex
+            // matrix for a 3-component doped EML).
+            const auto &donor_m    = (m0->homo_ev >= m1->homo_ev) ? *m0 : *m1;
+            const auto &acceptor_m = (m0->lumo_ev <= m1->lumo_ev) ? *m0 : *m1;
+            eff.homo_ev            = donor_m.homo_ev;
+            eff.lumo_ev            = acceptor_m.lumo_ev;
+            eff.mu_h_m2_vs         = 0.5 * donor_m.mu_h_m2_vs;
+            eff.mu_e_m2_vs         = 0.5 * acceptor_m.mu_e_m2_vs;
+            eff.pf_beta_h          = donor_m.pf_beta_h;
+            eff.pf_beta_e          = acceptor_m.pf_beta_e;
+            eff.relative_permittivity = 0.5 * (donor_m.relative_permittivity +
+                                               acceptor_m.relative_permittivity);
+            eff.refractive_index_n    = 0.5 * (donor_m.refractive_index_n +
+                                            acceptor_m.refractive_index_n);
+            eff.langevin_prefactor    = 0.20;
+            eff.delta_est_ev          = 0.03;
+            eff.emitter_kind          = emitter_type::tadf;
+            const double e_ex =
+                std::clamp((eff.lumo_ev - eff.homo_ev) + 0.05, 1.85, 2.95);
+            eff.lambda_em_nm = 1239.841984 / e_ex;
+            eff.t1_ev        = std::min(donor_m.t1_ev, acceptor_m.t1_ev);
+          }
         } else if (m0) {
-          eff      = *m0;
-          eff.name = mat_name;
+          eff                   = *m0;
+          eff.name              = mat_name;
+          eff.doping_wt_percent = comp_wt;
+          if (guest_key.empty() && is_emitting_guest_material(*m0)) {
+            guest_key = comp_keys[0];
+          }
           bundle.imputed_fields.push_back(mat_name + ":acceptor_fallback");
         } else if (m1) {
-          eff      = *m1;
-          eff.name = mat_name;
+          eff                   = *m1;
+          eff.name              = mat_name;
+          eff.doping_wt_percent = comp_wt;
+          if (guest_key.empty() && is_emitting_guest_material(*m1)) {
+            guest_key = comp_keys[1];
+          }
           bundle.imputed_fields.push_back(mat_name + ":donor_fallback");
         } else {
           bundle.imputed_fields.push_back(mat_name + ":full_default_baseline");
@@ -382,30 +654,126 @@ assembled_device_bundle parse_device_stack(
           eff.dipole_horizontal_ratio = dopant_m->dipole_horizontal_ratio;
         }
 
+        // Deterministic prioritized literature overlay:
+        //   Tier 1: exact full blend key (norm_kv == norm_blend)
+        //   Tier 2: full blend + descriptor (e.g. "DEX:PO-T2T exciplex")
+        //   Tier 3: exact emitting guest component key (e.g. "Ir(ppy)3")
+        //   Tier 4: other non-host/non-transport component key (only if no
+        //           explicit emitting guest is present)
         const std::string norm_blend =
             prior_material_library::normalize_key(mat_name);
-        for (const auto &kv : lit_materials) {
-          const std::string norm_kv =
-              prior_material_library::normalize_key(kv.first);
-          if (norm_kv == norm_blend ||
-              norm_kv.find(norm_blend) != std::string::npos) {
-            if (kv.second.provenance.find("lit_lambda") != std::string::npos) {
-              eff.lambda_em_nm = kv.second.lambda_em_nm;
+        bool set_lambda = false;
+        bool set_t1     = false;
+        bool set_dest   = false;
+        bool set_plqy   = false;
+        bool set_fwhm   = false;
+        bool set_homo   = false;
+        bool set_lumo   = false;
+        bool set_muh    = false;
+        bool set_mue    = false;
+        bool any_lit    = false;
+        std::string lit_tags;
+
+        auto apply_lit_entry = [&](const material_params &src,
+                                   bool allow_electronic) {
+          const auto &prov = src.provenance;
+          if (allow_electronic) {
+            if (!set_homo && prov.find("lit_homo") != std::string::npos) {
+              eff.homo_ev = src.homo_ev;
+              set_homo    = true;
+              any_lit     = true;
+              lit_tags += "+lit_homo";
             }
-            if (kv.second.provenance.find("lit_t1") != std::string::npos) {
-              eff.t1_ev = kv.second.t1_ev;
+            if (!set_lumo && prov.find("lit_lumo") != std::string::npos) {
+              eff.lumo_ev = src.lumo_ev;
+              set_lumo    = true;
+              any_lit     = true;
+              lit_tags += "+lit_lumo";
             }
-            if (kv.second.provenance.find("lit_dest") != std::string::npos) {
-              eff.delta_est_ev = kv.second.delta_est_ev;
+            if (!set_muh && prov.find("lit_muh") != std::string::npos) {
+              eff.mu_h_m2_vs = src.mu_h_m2_vs;
+              set_muh        = true;
+              any_lit        = true;
+              lit_tags += "+lit_muh";
             }
-            if (kv.second.provenance.find("lit_plqy") != std::string::npos) {
-              eff.plqy = kv.second.plqy;
+            if (!set_mue && prov.find("lit_mue") != std::string::npos) {
+              eff.mu_e_m2_vs = src.mu_e_m2_vs;
+              set_mue        = true;
+              any_lit        = true;
+              lit_tags += "+lit_mue";
             }
-            if (kv.second.provenance.find("lit_fwhm") != std::string::npos) {
-              eff.fwhm_nm = kv.second.fwhm_nm;
-            }
-            eff.provenance = "literature+effective_medium";
           }
+          if (!set_lambda && prov.find("lit_lambda") != std::string::npos) {
+            eff.lambda_em_nm = src.lambda_em_nm;
+            set_lambda       = true;
+            any_lit          = true;
+            lit_tags += "+lit_lambda";
+          }
+          if (!set_t1 && prov.find("lit_t1") != std::string::npos) {
+            eff.t1_ev = src.t1_ev;
+            set_t1    = true;
+            any_lit   = true;
+            lit_tags += "+lit_t1";
+          }
+          if (!set_dest && prov.find("lit_dest") != std::string::npos) {
+            eff.delta_est_ev = src.delta_est_ev;
+            set_dest         = true;
+            any_lit          = true;
+            lit_tags += "+lit_dest";
+          }
+          if (!set_plqy && prov.find("lit_plqy") != std::string::npos) {
+            eff.plqy = src.plqy;
+            set_plqy = true;
+            any_lit  = true;
+            lit_tags += "+lit_plqy";
+          }
+          if (!set_fwhm && prov.find("lit_fwhm") != std::string::npos) {
+            eff.fwhm_nm = src.fwhm_nm;
+            set_fwhm    = true;
+            any_lit     = true;
+            lit_tags += "+lit_fwhm";
+          }
+        };
+
+        // Tier 1: exact full blend
+        for (const auto &entry : sorted_lit) {
+          if (entry.norm_key == norm_blend) {
+            apply_lit_entry(*entry.params, true);
+          }
+        }
+        // Tier 2: full blend + descriptor suffix/prefix
+        if (norm_blend.size() >= 4U) {
+          for (const auto &entry : sorted_lit) {
+            if (entry.norm_key != norm_blend &&
+                entry.norm_key.find(norm_blend) != std::string::npos) {
+              apply_lit_entry(*entry.params, false);
+            }
+          }
+        }
+        // Tier 3: exact emitting guest component
+        if (!guest_key.empty()) {
+          for (const auto &entry : sorted_lit) {
+            if (entry.norm_key == guest_key) {
+              apply_lit_entry(*entry.params, false);
+            }
+          }
+        } else {
+          // Tier 4: other non-host/non-transport component exact match
+          for (const auto &ck : comp_keys) {
+            if (ck.empty()) {
+              continue;
+            }
+            for (const auto &entry : sorted_lit) {
+              if (entry.norm_key == ck &&
+                  !is_non_emitting_role(entry.params->role)) {
+                apply_lit_entry(*entry.params, false);
+              }
+            }
+          }
+        }
+
+        if (any_lit) {
+          eff.provenance = "literature+effective_medium" + lit_tags;
         }
 
         layer.material    = eff;
@@ -422,6 +790,8 @@ assembled_device_bundle parse_device_stack(
   }
 
   // Ensure at least one electrically active layer is marked emitting.
+  // Prioritize active layers with role == layer_role::eml before falling back
+  // to the middle active layer.
   bool any_eml = false;
   for (const auto &l : bundle.stack.layers) {
     if (l.is_emitting && !l.optical_only) {
@@ -430,13 +800,20 @@ assembled_device_bundle parse_device_stack(
     }
   }
   if (!any_eml && !bundle.stack.layers.empty()) {
+    std::optional<std::size_t> eml_role_idx;
     std::vector<std::size_t> active_ids;
     for (std::size_t i = 0; i < bundle.stack.layers.size(); ++i) {
-      if (!bundle.stack.layers[i].optical_only) {
+      const auto &l = bundle.stack.layers[i];
+      if (!l.optical_only) {
         active_ids.push_back(i);
+        if (!eml_role_idx.has_value() && l.role == layer_role::eml) {
+          eml_role_idx = i;
+        }
       }
     }
-    if (!active_ids.empty()) {
+    if (eml_role_idx.has_value()) {
+      bundle.stack.layers[*eml_role_idx].is_emitting = true;
+    } else if (!active_ids.empty()) {
       const std::size_t mid                = active_ids[active_ids.size() / 2U];
       bundle.stack.layers[mid].is_emitting = true;
       bundle.stack.layers[mid].role        = layer_role::eml;

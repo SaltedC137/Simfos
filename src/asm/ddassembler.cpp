@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include "base/constitutive.hpp"
@@ -613,33 +614,45 @@ double dd_assembler::compute_residual_norm(
 }
 
 double dd_assembler::compute_weighted_residual_norm(
-    const dd_system_workspace &ws, const std::vector<linalg::vec3> &res,
-    const dd_config &cfg) noexcept {
+    const dd_system_workspace &ws, const std::vector<linalg::vec3> &state,
+    const std::vector<linalg::vec3> &res, const dd_config &cfg) noexcept {
   const std::size_t n = ws.grid.num_cells();
-  if (n == 0U || res.size() != n) {
+  if (n == 0U || res.size() != n || state.size() != n) {
     return 0.0;
   }
   // Use characteristic carrier density/flux scale including one-way thermal
   // exchange flux scale so IEEE-754 cancellation floor at equilibrium (where
   // net J_f == 0 but one-way drift/diffusion fluxes are O(1)) does not produce
-  // spurious O(1) weighted residuals while still catching real low-bias error.
+  // spurious O(1) weighted residuals while still enforcing tight conservation
+  // on high-barrier / low-current devices.
   double j_device_max = 0.0;
+  double j_tot_min    = std::numeric_limits<double>::infinity();
+  double j_tot_max    = -std::numeric_limits<double>::infinity();
+  double j_tot_sum    = 0.0;
   for (std::size_t f = 0; f <= n; ++f) {
-    j_device_max = std::max(j_device_max, std::abs(ws.jn_face_buf[f]) +
-                                              std::abs(ws.jp_face_buf[f]));
+    const double jn = ws.jn_face_buf[f];
+    const double jp = ws.jp_face_buf[f];
+    j_device_max    = std::max(j_device_max, std::abs(jn) + std::abs(jp));
+    const double jt = jn + jp;
+    j_tot_min       = std::min(j_tot_min, jt);
+    j_tot_max       = std::max(j_tot_max, jt);
+    j_tot_sum += jt;
   }
-  const double j_floor = std::max(1.0e-4 * j_device_max, 1.0e-9);
+  const double j_tot_avg = j_tot_sum / static_cast<double>(n + 1U);
+  const double j_floor   = std::max(1.0e-5 * j_device_max, 1.0e-18);
 
-  double max_scaled    = 0.0;
+  double max_scaled = 0.0;
+  double max_exch   = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
     const double s0 =
         std::max({1.0, ws.anode_eps_cond_hat, ws.cathode_eps_cond_hat});
-    max_scaled           = std::max(max_scaled, std::abs(res[i](0)) / s0);
+    max_scaled = std::max(max_scaled, std::abs(res[i](0)) / s0);
 
-    const double theta_n = std::exp(ws.state[i](1));
-    const double theta_p = std::exp(ws.state[i](2));
-    const double exch_n  = ws.cells[i].n0_hat * theta_n * 1.0e-2;
-    const double exch_p  = ws.cells[i].n0_hat * theta_p * 1.0e-2;
+    const double theta_n = std::exp(state[i](1));
+    const double theta_p = std::exp(state[i](2));
+    const double exch_n  = ws.cells[i].n0_hat * theta_n * 1.0e-4;
+    const double exch_p  = ws.cells[i].n0_hat * theta_p * 1.0e-4;
+    max_exch             = std::max({max_exch, exch_n, exch_p});
 
     if (cfg.enable_bipolar) {
       const double jn_scale =
@@ -652,6 +665,14 @@ double dd_assembler::compute_weighted_residual_norm(
                   exch_p, j_floor});
     max_scaled = std::max(max_scaled, std::abs(res[i](2)) / jp_scale);
   }
+
+  // Enforce global face-to-face total-current conservation so O(N) sums of
+  // small per-cell continuity residuals cannot accumulate into multi-percent
+  // conservation errors on high-barrier devices.
+  const double j_cons_scale =
+      std::max({std::abs(j_tot_avg), 1.0e-2 * j_device_max, max_exch, j_floor});
+  const double j_cons_rel = (j_tot_max - j_tot_min) / j_cons_scale;
+  max_scaled              = std::max(max_scaled, j_cons_rel);
   return max_scaled;
 }
 

@@ -49,6 +49,11 @@ public:
 
   [[nodiscard]] std::atomic<bool> *raw_flag() noexcept { return flag_.get(); }
 
+  [[nodiscard]] std::shared_ptr<std::atomic<bool>>
+  shared_flag() const noexcept {
+    return flag_;
+  }
+
 private:
   std::shared_ptr<std::atomic<bool>> flag_;
 };

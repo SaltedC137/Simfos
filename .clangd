@@ -19,6 +19,8 @@ CompileFlags:
     - -x
     - cu
   Add:
+    - -I/home/sallyface/project/oled/NERRE/src/oled_simulator/include
+    - -I/home/sallyface/project/oled/NERRE/src/oled_simulator
     - -xcuda
     - --cuda-host-only
     - -nocudainc

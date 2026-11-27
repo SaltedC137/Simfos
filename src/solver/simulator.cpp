@@ -104,7 +104,7 @@ simulation_result oled_simulator::run_full_simulation(
     if (l.is_emitting) {
       ep.delta_est_ev = l.material.delta_est_ev;
       if (!exc_params.is_phosphorescent &&
-          exc_params.emitter_kind == emitter_type::tadf) {
+          exc_params.emitter_kind == emitter_type::auto_detect) {
         ep.emitter_kind = l.material.emitter_kind;
       }
       found_eml = true;
@@ -116,7 +116,7 @@ simulation_result oled_simulator::run_full_simulation(
       if (l.role == layer_role::eml) {
         ep.delta_est_ev = l.material.delta_est_ev;
         if (!exc_params.is_phosphorescent &&
-            exc_params.emitter_kind == emitter_type::tadf) {
+            exc_params.emitter_kind == emitter_type::auto_detect) {
           ep.emitter_kind = l.material.emitter_kind;
         }
         break;
@@ -130,6 +130,11 @@ simulation_result oled_simulator::run_full_simulation(
     res.success = false;
     res.warnings.emplace_back("Exciton kinetics solver failed");
     return res;
+  }
+  if (!res.exciton.reached_1000_cd_m2) {
+    res.warnings.emplace_back(
+        "Simulated luminance did not reach 1000 cd/m^2; eqe_at_1000 reports "
+        "high-current endpoint value");
   }
 
   // Coupled electro-optical post-processing (P0-3): recompute exact photometric

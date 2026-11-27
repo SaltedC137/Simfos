@@ -139,13 +139,16 @@ exciton_result exciton_kinetics_solver::solve(
   // Locate EML thickness, free-space PLQY, and emitter mechanism.
   double eml_thick_m    = 20.0 * constants::nm_to_m;
   double plqy_free      = 0.80;
-  emitter_type eml_kind = params.emitter_kind;
+  emitter_type eml_kind = emitter_type::tadf;
   bool found_eml        = false;
   for (const auto &l : stack.layers) {
     if (l.is_emitting) {
       eml_thick_m = std::max(l.thickness_nm, 1.0) * constants::nm_to_m;
-      plqy_free   = std::clamp(l.material.plqy, 0.005, 0.9999);
-      eml_kind    = l.material.emitter_kind;
+      plqy_free   = std::clamp(l.material.plqy, constants::plqy_min,
+                               constants::plqy_max);
+      eml_kind    = (l.material.emitter_kind == emitter_type::auto_detect)
+                        ? emitter_type::tadf
+                        : l.material.emitter_kind;
       found_eml   = true;
       break;
     }
@@ -154,18 +157,22 @@ exciton_result exciton_kinetics_solver::solve(
     for (const auto &l : stack.layers) {
       if (l.role == layer_role::eml) {
         eml_thick_m = std::max(l.thickness_nm, 1.0) * constants::nm_to_m;
-        plqy_free   = std::clamp(l.material.plqy, 0.005, 0.9999);
-        eml_kind    = l.material.emitter_kind;
+        plqy_free   = std::clamp(l.material.plqy, constants::plqy_min,
+                                 constants::plqy_max);
+        eml_kind    = (l.material.emitter_kind == emitter_type::auto_detect)
+                          ? emitter_type::tadf
+                          : l.material.emitter_kind;
         break;
       }
     }
   }
-  // Honor explicit caller override on params.
+  // Honor explicit caller override on params (including explicit tadf).
   const emitter_type kind =
       params.is_phosphorescent
           ? emitter_type::phosphorescence
-          : (params.emitter_kind != emitter_type::tadf ? params.emitter_kind
-                                                       : eml_kind);
+          : (params.emitter_kind != emitter_type::auto_detect
+                 ? params.emitter_kind
+                 : eml_kind);
 
   // Apply cavity Purcell factor ONCE strictly to the emitting state radiative
   // rate, after anchoring free-space non-radiative rate to plqy_free (P0-1).
@@ -218,13 +225,37 @@ exciton_result exciton_kinetics_solver::solve(
   }
   res.k_risc_inv_s = k_risc;
 
-  // Extract positive-current DD curve points sorted by current density for
-  // smooth interpolation of gamma(J), w_eff(J), and n_pol(J) (P1-7).
+  // Extract valid forward-bias positive-current DD curve points (filtering
+  // reverse/sub-threshold noisy points) sorted by current density for smooth
+  // interpolation of gamma(J), w_eff(J), and n_pol(J) (P1-7).
+  bool has_forward_iv = false;
+  double v_noise_cut  = 0.0;
+  for (const auto &pt : electrical.iv_curve) {
+    if (pt.voltage_v > 0.0) {
+      has_forward_iv = true;
+      if (!std::isfinite(pt.j_total_ma_cm2) || pt.j_total_ma_cm2 <= 0.0) {
+        v_noise_cut = std::max(v_noise_cut, pt.voltage_v);
+      }
+    }
+  }
   std::vector<const dd_iv_point *> pos_iv;
   pos_iv.reserve(electrical.iv_curve.size());
   for (const auto &pt : electrical.iv_curve) {
-    if (pt.j_total_ma_cm2 > 1.0e-9) {
+    if (pt.voltage_v > v_noise_cut && pt.voltage_v > 0.0 &&
+        std::isfinite(pt.j_total_ma_cm2) && pt.j_total_ma_cm2 > 1.0e-6 &&
+        std::isfinite(pt.charge_balance_gamma) &&
+        pt.charge_balance_gamma >= 0.0) {
       pos_iv.push_back(&pt);
+    }
+  }
+  if (pos_iv.empty() && has_forward_iv) {
+    for (const auto &pt : electrical.iv_curve) {
+      if (pt.voltage_v > v_noise_cut && pt.voltage_v > 0.0 &&
+          std::isfinite(pt.j_total_ma_cm2) && pt.j_total_ma_cm2 > 1.0e-12 &&
+          std::isfinite(pt.charge_balance_gamma) &&
+          pt.charge_balance_gamma >= 0.0) {
+        pos_iv.push_back(&pt);
+      }
     }
   }
   std::sort(pos_iv.begin(), pos_iv.end(),
@@ -251,7 +282,7 @@ exciton_result exciton_kinetics_solver::solve(
     const double j_ma_cm2 = std::pow(10.0, log_j);
     const double j_a_m2   = j_ma_cm2 / constants::a_m2_to_ma_cm2;
 
-    double gamma_j        = 1.0;
+    double gamma_j        = (pos_iv.empty() && has_forward_iv) ? 0.0 : 1.0;
     double w_eff_m        = eml_thick_m;
     double n_polaron      = 1.0e21 * std::sqrt(std::max(j_ma_cm2, 1.0e-6));
 
@@ -373,6 +404,7 @@ exciton_result exciton_kinetics_solver::solve(
       break;
     }
   }
+  res.reached_1000_cd_m2 = found_1000;
   if (!found_1000 && !res.rolloff_curve.empty()) {
     // Device luminance never reached 1000 cd/m^2 -> report endpoint value.
     res.eqe_at_1000 = res.rolloff_curve.back().eqe;

@@ -21,6 +21,8 @@ std::size_t round_up_align(std::size_t bytes, std::size_t align) noexcept {
   return ((bytes + align - 1U) / align) * align;
 }
 
+std::atomic<bool> g_used_cuda_pinned{false};
+
 } // namespace
 
 struct memory_manager::impl {
@@ -31,6 +33,7 @@ struct memory_manager::impl {
 
   std::mutex pool_mutex;
   std::vector<pool_block> free_device_blocks;
+  std::vector<void *> free_streams;
   void *stream = nullptr;
 
   std::atomic<std::size_t> active_host_bytes{0};
@@ -52,13 +55,36 @@ memory_manager::memory_manager() : impl_(new impl()) {}
 
 memory_manager::~memory_manager() {
   if (impl_ != nullptr) {
-    purge_device_pool();
-    if (impl_->stream != nullptr) {
-      oled_sim_cuda_stream_destroy(impl_->stream);
+    // Guard against cudaErrorCudartUnloading during static process teardown:
+    // has_device_backend() calls cudaGetDeviceCount, which returns non-success
+    // if the CUDA runtime is already unloading.
+    if (has_device_backend()) {
+      purge_device_pool();
+      std::vector<void *> streams_to_destroy;
+      void *def_stream = nullptr;
+      {
+        const std::scoped_lock lock(impl_->pool_mutex);
+        streams_to_destroy.swap(impl_->free_streams);
+        def_stream    = impl_->stream;
+        impl_->stream = nullptr;
+      }
+      for (void *s : streams_to_destroy) {
+        if (s != nullptr) {
+          oled_sim_cuda_stream_destroy(s);
+        }
+      }
+      if (def_stream != nullptr) {
+        oled_sim_cuda_stream_destroy(def_stream);
+      }
+    } else {
+      const std::scoped_lock lock(impl_->pool_mutex);
+      impl_->free_device_blocks.clear();
+      impl_->free_streams.clear();
       impl_->stream = nullptr;
     }
-    delete impl_;
-    impl_ = nullptr;
+    impl *dead = impl_;
+    impl_      = nullptr;
+    delete dead;
   }
 }
 
@@ -75,6 +101,7 @@ void *memory_manager::allocate_host(std::size_t bytes, bool pinned) {
     if (oled_sim_cuda_malloc_host(&ptr, bytes) != 0 || ptr == nullptr) {
       throw std::bad_alloc();
     }
+    g_used_cuda_pinned.store(true, std::memory_order_relaxed);
   } else {
     const std::size_t aligned_bytes = round_up_align(bytes, k_alignment);
 #if defined(_WIN32)
@@ -88,10 +115,12 @@ void *memory_manager::allocate_host(std::size_t bytes, bool pinned) {
       throw std::bad_alloc();
     }
   }
-  const std::size_t active =
-      impl_->active_host_bytes.fetch_add(bytes, std::memory_order_relaxed) +
-      bytes;
-  update_peak(impl_->peak_host_bytes, active);
+  if (impl_ != nullptr) {
+    const std::size_t active =
+        impl_->active_host_bytes.fetch_add(bytes, std::memory_order_relaxed) +
+        bytes;
+    update_peak(impl_->peak_host_bytes, active);
+  }
   return ptr;
 }
 
@@ -102,14 +131,16 @@ void memory_manager::deallocate_host(void *ptr, std::size_t bytes,
   }
   if (pinned && has_device_backend()) {
     oled_sim_cuda_free_host(ptr);
-  } else {
+  } else if (!pinned || !g_used_cuda_pinned.load(std::memory_order_relaxed)) {
 #if defined(_WIN32)
     _aligned_free(ptr);
 #else
     std::free(ptr);
 #endif
   }
-  impl_->active_host_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  if (impl_ != nullptr) {
+    impl_->active_host_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  }
 }
 
 void *memory_manager::allocate_device(std::size_t bytes) {
@@ -123,10 +154,12 @@ void *memory_manager::allocate_device(std::size_t bytes) {
   if (oled_sim_cuda_malloc(&ptr, bytes) != 0 || ptr == nullptr) {
     throw std::bad_alloc();
   }
-  const std::size_t active =
-      impl_->active_device_bytes.fetch_add(bytes, std::memory_order_relaxed) +
-      bytes;
-  update_peak(impl_->peak_device_bytes, active);
+  if (impl_ != nullptr) {
+    const std::size_t active =
+        impl_->active_device_bytes.fetch_add(bytes, std::memory_order_relaxed) +
+        bytes;
+    update_peak(impl_->peak_device_bytes, active);
+  }
   return ptr;
 }
 
@@ -134,8 +167,12 @@ void memory_manager::deallocate_device(void *ptr, std::size_t bytes) noexcept {
   if (ptr == nullptr) {
     return;
   }
-  oled_sim_cuda_free(ptr);
-  impl_->active_device_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  if (has_device_backend()) {
+    oled_sim_cuda_free(ptr);
+  }
+  if (impl_ != nullptr) {
+    impl_->active_device_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  }
 }
 
 void *memory_manager::acquire_device_scratch(std::size_t bytes,
@@ -176,6 +213,10 @@ void memory_manager::release_device_scratch(
   if (ptr == nullptr || allocated_bytes == 0) {
     return;
   }
+  if (impl_ == nullptr) {
+    deallocate_device(ptr, allocated_bytes);
+    return;
+  }
   const std::scoped_lock lock(impl_->pool_mutex);
   constexpr std::size_t k_max_cached_blocks = 16U;
   if (impl_->free_device_blocks.size() >= k_max_cached_blocks) {
@@ -186,6 +227,9 @@ void memory_manager::release_device_scratch(
 }
 
 void memory_manager::purge_device_pool() noexcept {
+  if (impl_ == nullptr) {
+    return;
+  }
   const std::scoped_lock lock(impl_->pool_mutex);
   for (const auto &blk : impl_->free_device_blocks) {
     deallocate_device(blk.ptr, blk.bytes);
@@ -194,7 +238,7 @@ void memory_manager::purge_device_pool() noexcept {
 }
 
 void *memory_manager::default_stream() noexcept {
-  if (!has_device_backend()) {
+  if (impl_ == nullptr || !has_device_backend()) {
     return nullptr;
   }
   const std::scoped_lock lock(impl_->pool_mutex);
@@ -207,11 +251,62 @@ void *memory_manager::default_stream() noexcept {
   return impl_->stream;
 }
 
-void memory_manager::synchronize_stream(void *stream) noexcept {
-  if (!has_device_backend()) {
+void *memory_manager::acquire_stream() noexcept {
+  if (impl_ == nullptr || !has_device_backend()) {
+    return nullptr;
+  }
+  {
+    const std::scoped_lock lock(impl_->pool_mutex);
+    if (!impl_->free_streams.empty()) {
+      void *s = impl_->free_streams.back();
+      impl_->free_streams.pop_back();
+      return s;
+    }
+  }
+  void *s = nullptr;
+  if (oled_sim_cuda_stream_create(&s) == 0) {
+    return s;
+  }
+  return nullptr;
+}
+
+void memory_manager::release_stream(void *stream) noexcept {
+  if (stream == nullptr) {
     return;
   }
-  void *target = (stream != nullptr) ? stream : impl_->stream;
+  if (impl_ == nullptr) {
+    if (has_device_backend()) {
+      oled_sim_cuda_stream_destroy(stream);
+    }
+    return;
+  }
+  bool should_destroy = false;
+  {
+    const std::scoped_lock lock(impl_->pool_mutex);
+    if (stream == impl_->stream) {
+      return;
+    }
+    constexpr std::size_t k_max_cached_streams = 32U;
+    if (impl_->free_streams.size() >= k_max_cached_streams) {
+      should_destroy = true;
+    } else {
+      impl_->free_streams.push_back(stream);
+    }
+  }
+  if (should_destroy && has_device_backend()) {
+    oled_sim_cuda_stream_destroy(stream);
+  }
+}
+
+void memory_manager::synchronize_stream(void *stream) noexcept {
+  if (impl_ == nullptr || !has_device_backend()) {
+    return;
+  }
+  void *target = stream;
+  if (target == nullptr) {
+    const std::scoped_lock lock(impl_->pool_mutex);
+    target = impl_->stream;
+  }
   if (target != nullptr) {
     oled_sim_cuda_stream_sync(target);
   }

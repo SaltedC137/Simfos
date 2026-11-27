@@ -4,6 +4,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "asm/ddassembler.hpp"
@@ -16,7 +17,7 @@ namespace sim {
 namespace {
 
 inline double carrier_s_max(statistics_model mode) noexcept {
-  return (mode == statistics_model::boltzmann) ? 6.0 : -1.0e-7;
+  return (mode == statistics_model::boltzmann) ? 6.0 : constants::log_theta_max;
 }
 
 solver_status solve_equilibrium_inplace(assembly::dd_system_workspace &ws,
@@ -38,9 +39,12 @@ solver_status solve_equilibrium_inplace(assembly::dd_system_workspace &ws,
   iters_out = 0;
   res_out   = std::numeric_limits<double>::infinity();
 
+  if (cfg.is_cancelled()) {
+    return solver_status::cancelled;
+  }
+
   for (int iter = 0; iter < cfg.max_newton_iters; ++iter) {
-    if (cfg.cancel_flag != nullptr &&
-        cfg.cancel_flag->load(std::memory_order_relaxed)) {
+    if (cfg.is_cancelled()) {
       return solver_status::cancelled;
     }
 
@@ -90,15 +94,18 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
       assembly::dd_assembler::compute_residual_norm(ws.residual);
   double res   = res0;
   double w_res = assembly::dd_assembler::compute_weighted_residual_norm(
-      ws, ws.residual, cfg);
+      ws, ws.state, ws.residual, cfg);
 
   iters_out          = 0;
   res_out            = res;
   const double s_max = carrier_s_max(cfg.stats_mode);
 
+  if (cfg.is_cancelled()) {
+    return solver_status::cancelled;
+  }
+
   for (int iter = 0; iter < cfg.max_newton_iters; ++iter) {
-    if (cfg.cancel_flag != nullptr &&
-        cfg.cancel_flag->load(std::memory_order_relaxed)) {
+    if (cfg.is_cancelled()) {
       return solver_status::cancelled;
     }
     if (res < cfg.newton_abs_tol && w_res < 1.0e-3) {
@@ -207,14 +214,14 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
       trial_res =
           assembly::dd_assembler::compute_residual_norm(ws.perturbed_res);
       trial_w = assembly::dd_assembler::compute_weighted_residual_norm(
-          ws, ws.perturbed_res, cfg);
+          ws, ws.trial_state, ws.perturbed_res, cfg);
 
       const bool strict_decrease =
-          std::isfinite(trial_res) &&
+          std::isfinite(trial_res) && std::isfinite(trial_w) &&
           (trial_res < res * (1.0 - 1.0e-4 * alpha) ||
            (trial_res < cfg.newton_abs_tol && trial_w < 1.0e-3) ||
            (trial_w < w_res * (1.0 - 1.0e-4 * alpha) &&
-            trial_res <= res * 1.25));
+            trial_res <= std::max(res * 1.25, cfg.newton_abs_tol)));
       if (strict_decrease) {
         accepted  = true;
         alpha_acc = alpha;
@@ -248,7 +255,7 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
     const double step_inf    = std::max(max_dpsi, max_dlog_active) * alpha_acc;
     const bool converged_abs = (res < cfg.newton_abs_tol && w_res < 1.0e-3);
     const bool converged_step =
-        (step_inf < 1.0e-7 &&
+        (step_inf < 1.0e-7 && w_res < 1.0e-3 &&
          (res < std::max(cfg.newton_abs_tol * 10.0,
                          cfg.newton_rel_tol * std::max(1.0, res0)) ||
           w_res < 1.0e-5));
@@ -463,8 +470,12 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
   result.equilibrium_state =
       export_state(ws, stack, cfg, 0.0, eq_iters, eq_res, eq_st);
   if (eq_st != solver_status::converged) {
-    result.status  = eq_st;
-    result.message = "Equilibrium Poisson solver failed to converge";
+    result.status = eq_st;
+    result.message =
+        (eq_st == solver_status::cancelled)
+            ? "Simulation cancelled"
+            : "Equilibrium Poisson solver failed to converge";
+    result.elapsed_ms = timer.elapsed_ms();
     return result;
   }
 
@@ -501,8 +512,10 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
   };
 
   // Bidirectional voltage continuation starting from V = 0 V.
-  auto march_branch = [&](double v_target, std::vector<dd_iv_point> &branch_pts,
-                          dd_state_1d &end_state) -> solver_status {
+  auto march_branch =
+      [&](double v_target, std::optional<double> v_pin,
+          std::vector<dd_iv_point> &branch_pts, dd_state_1d &end_state,
+          std::optional<dd_state_1d> &pinned_state) -> solver_status {
     ws.state         = eq_state_vec;
     double v_cur     = 0.0;
     double dv        = std::max(cfg.v_step_v, cfg.min_v_step_v);
@@ -515,12 +528,16 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
     double prev2_v = 0.0;
 
     while (dir * (v_target - v_cur) > 1.0e-9) {
-      if (cfg.cancel_flag != nullptr &&
-          cfg.cancel_flag->load(std::memory_order_relaxed)) {
+      if (cfg.is_cancelled()) {
+        result.message = "Simulation cancelled";
         return solver_status::cancelled;
       }
 
       double v_next = v_cur + dir * dv;
+      if (v_pin.has_value() && dir * (*v_pin - v_cur) > 1.0e-9 &&
+          dir * (v_next - *v_pin) > 0.0) {
+        v_next = *v_pin;
+      }
       if (dir * (v_next - v_target) > 0.0) {
         v_next = v_target;
       }
@@ -571,12 +588,16 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
         if (v_cur >= v_lo - 1.0e-9 && v_cur <= v_hi + 1.0e-9) {
           branch_pts.push_back(make_iv_point(pt_state));
         }
+        if (v_pin.has_value() && std::abs(v_cur - *v_pin) <= 1.0e-9) {
+          pinned_state = pt_state;
+        }
         end_state = std::move(pt_state);
 
         if (iters <= 8 && dv < cfg.v_step_v) {
           dv = std::min(cfg.v_step_v, dv * 1.5);
         }
       } else if (st == solver_status::cancelled) {
+        result.message = "Simulation cancelled";
         return solver_status::cancelled;
       } else {
         ws.state = prev_state;
@@ -596,15 +617,28 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
   std::vector<dd_iv_point> pos_pts;
   dd_state_1d neg_end = result.equilibrium_state;
   dd_state_1d pos_end = result.equilibrium_state;
+  std::optional<dd_state_1d> neg_pinned;
+  std::optional<dd_state_1d> pos_pinned;
+
+  const std::optional<double> neg_pin =
+      (cfg.v_end_v < -1.0e-9 && cfg.v_end_v > v_lo + 1.0e-9)
+          ? std::optional<double>(cfg.v_end_v)
+          : std::nullopt;
+  const std::optional<double> pos_pin =
+      (cfg.v_end_v > 1.0e-9 && cfg.v_end_v < v_hi - 1.0e-9)
+          ? std::optional<double>(cfg.v_end_v)
+          : std::nullopt;
 
   if (v_lo < -1.0e-9) {
-    const solver_status st_neg = march_branch(v_lo, neg_pts, neg_end);
+    const solver_status st_neg =
+        march_branch(v_lo, neg_pin, neg_pts, neg_end, neg_pinned);
     if (st_neg != solver_status::converged) {
       result.status = st_neg;
     }
   }
   if (result.status == solver_status::converged && v_hi > 1.0e-9) {
-    const solver_status st_pos = march_branch(v_hi, pos_pts, pos_end);
+    const solver_status st_pos =
+        march_branch(v_hi, pos_pin, pos_pts, pos_end, pos_pinned);
     if (st_pos != solver_status::converged) {
       result.status = st_pos;
     }
@@ -622,8 +656,15 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
     result.iv_curve.push_back(pt);
   }
 
-  result.final_state =
-      (cfg.v_end_v >= 0.0) ? std::move(pos_end) : std::move(neg_end);
+  if (std::abs(cfg.v_end_v) <= 1.0e-9) {
+    result.final_state = result.equilibrium_state;
+  } else if (cfg.v_end_v > 0.0) {
+    result.final_state =
+        pos_pinned.has_value() ? std::move(*pos_pinned) : std::move(pos_end);
+  } else {
+    result.final_state =
+        neg_pinned.has_value() ? std::move(*neg_pinned) : std::move(neg_end);
+  }
 
   std::vector<double> v_arr;
   std::vector<double> lum_arr;
@@ -638,6 +679,9 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
 
   if (result.status == solver_status::converged && result.message.empty()) {
     result.message = "Converged";
+  } else if (result.status == solver_status::cancelled &&
+             result.message.empty()) {
+    result.message = "Simulation cancelled";
   }
   result.elapsed_ms = timer.elapsed_ms();
   return result;

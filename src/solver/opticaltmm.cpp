@@ -299,9 +299,10 @@ void glass_air_effective_trans(const std::vector<optical_layer> &layers,
 }
 
 // Builds binned multi-z dipole quadrature samples inside the EML from the
-// electrical recombination profile. Note: recomb_weights should represent
-// cell-integrated weights (R(z_i)*dz_i) or normalized densities; if weights
-// correspond to non-uniform z_nm cells, spacing dz_i is automatically inferred.
+// electrical recombination profile. Contract: recomb_weights must already be
+// cell-integrated weights (R(z_i) * dz_i, as supplied by simulator.cpp), so
+// weights are accumulated directly per bin without re-multiplying by dz_i and
+// normalized across EML bins.
 std::vector<dipole_sample>
 build_dipole_samples(double eml_z_start_nm, double eml_thick_nm,
                      const std::vector<double> &recomb_z_nm,
@@ -320,11 +321,12 @@ build_dipole_samples(double eml_z_start_nm, double eml_thick_nm,
 
   for (std::size_t i = 0; i < recomb_z_nm.size(); ++i) {
     const double z_local = recomb_z_nm[i] - eml_z_start_nm;
-    if (z_local < 0.0 || z_local > eml_thick_nm || recomb_weights[i] <= 0.0) {
+    const double w       = recomb_weights[i];
+    if (z_local < 0.0 || z_local > eml_thick_nm || !std::isfinite(w) ||
+        w <= 0.0) {
       continue;
     }
-    const double w = recomb_weights[i];
-    const int b    = std::clamp(
+    const int b = std::clamp(
         static_cast<int>((z_local / std::max(eml_thick_nm, 1.0e-6)) * n_bins),
         0, n_bins - 1);
     bin_w[static_cast<std::size_t>(b)] += w;
@@ -425,7 +427,8 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
   }
 
   const auto &eml_layer = stack.layers[static_cast<std::size_t>(eml_stack_idx)];
-  const double plqy_free   = std::clamp(eml_layer.material.plqy, 0.01, 1.0);
+  const double plqy_free = std::clamp(eml_layer.material.plqy,
+                                      constants::plqy_min, constants::plqy_max);
   const double lambda_peak = eml_layer.material.lambda_em_nm;
   const double fwhm        = std::max(eml_layer.material.fwhm_nm, 15.0);
   const double horiz_ratio =
@@ -441,14 +444,10 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
 
   // Electrical z=0 starts at the first non-optical_only layer.
   double elec_eml_z_start_nm = 0.0;
-  double dist_eml_to_cathode = 0.0;
   for (int i = 0; i < static_cast<int>(stack.layers.size()); ++i) {
     const auto &l = stack.layers[static_cast<std::size_t>(i)];
     if (i < eml_stack_idx && !l.optical_only) {
       elec_eml_z_start_nm += l.thickness_nm;
-    }
-    if (i > eml_stack_idx) {
-      dist_eml_to_cathode += l.thickness_nm;
     }
     opt_layers.push_back(
         {cplx(l.material.refractive_index_n, l.material.extinction_coeff_k),
@@ -498,14 +497,37 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
   const double n_sub = std::max(stack.substrate_n, 1.0);
   const double n_e   = std::max(eml_layer.material.refractive_index_n, 1.0);
 
-  // Dynamically extend u_max when emitter is close to a lossy metal cathode so
-  // high-k near-field quenching is not truncated (P1-6).
-  const double d_metal_min =
-      std::max(dist_eml_to_cathode + 0.1 * eml_thick_nm, 5.0);
+  // Dynamically extend u_max when emitter is close to any lossy/metallic layer
+  // (k > 0.5) on either the anode side (e.g. Ag/Au top-emitting anodes) or the
+  // cathode side so high-k near-field quenching is not truncated (P1-6).
+  bool has_lossy_neighbor = false;
+  double d_abs_min        = 1.0e9;
+  {
+    double dist_nm = 0.0;
+    for (int idx = emit_opt_idx - 1; idx >= 1; --idx) {
+      const auto &ol = opt_layers[static_cast<std::size_t>(idx)];
+      if (ol.n_cplx.imag() > 0.5 && ol.thickness_nm > 0.0) {
+        d_abs_min          = std::min(d_abs_min, dist_nm + 0.1 * eml_thick_nm);
+        has_lossy_neighbor = true;
+      }
+      dist_nm += std::max(ol.thickness_nm, 0.0);
+    }
+    dist_nm = 0.0;
+    for (int idx = emit_opt_idx + 1;
+         idx + 1 < static_cast<int>(opt_layers.size()); ++idx) {
+      const auto &ol = opt_layers[static_cast<std::size_t>(idx)];
+      if (ol.n_cplx.imag() > 0.5 && ol.thickness_nm > 0.0) {
+        d_abs_min          = std::min(d_abs_min, dist_nm + 0.1 * eml_thick_nm);
+        has_lossy_neighbor = true;
+      }
+      dist_nm += std::max(ol.thickness_nm, 0.0);
+    }
+  }
   const double u_nearfield =
-      (stack.cathode_k > 0.5)
-          ? std::min(12.0,
-                     (lambda_peak / (2.0 * constants::pi * d_metal_min)) * 3.5)
+      has_lossy_neighbor
+          ? std::min(12.0, (lambda_peak / (2.0 * constants::pi *
+                                           std::max(d_abs_min, 5.0))) *
+                               3.5)
           : 0.0;
   const double u_max = std::max({cfg.u_max, n_e + 1.0, u_nearfield});
 
@@ -544,6 +566,11 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
       }
       LOG(INFO) << "Optical TMM executed on CUDA GPU (" << n_lam
                 << " wavelengths, " << dipoles.size() << " z-points)";
+    } else {
+      LOG(WARNING) << "CUDA Optical TMM failed (rc=" << rc
+                   << ", layers=" << opt_layers.size()
+                   << ", z_pts=" << dipoles.size()
+                   << "); falling back to CPU TMM solver";
     }
   }
 

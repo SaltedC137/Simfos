@@ -15,8 +15,8 @@ public:
 
   // Computes cavity outcoupling, Purcell factor, mode fractions, EL spectrum,
   // and CIE 1931 (x, y). If recomb_z_nm and recomb_weights are non-empty,
-  // averages over the electrical recombination profile p_rec(z); otherwise
-  // evaluates at the center of the emitting layer.
+  // recomb_weights are treated as cell-integrated weights (R(z_i) * dz_i)
+  // binned inside the emitting layer; otherwise evaluates at the EML center.
   [[nodiscard]] tmm_result
   solve(const device_stack &stack, const tmm_config &cfg = {},
         const std::vector<double> &recomb_z_nm    = {},

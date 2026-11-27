@@ -150,10 +150,12 @@ double compute_loss(const simulation_result &sim_res,
       double log_j_sim = -9.0;
       bool matched     = false;
       for (std::size_t i = 1U; i < curve.size(); ++i) {
-        if (curve[i].voltage_v >= v_exp && curve[i - 1U].voltage_v <= v_exp) {
-          const double span = curve[i].voltage_v - curve[i - 1U].voltage_v;
-          const double w    = (span > 1.0e-9)
-                                  ? ((v_exp - curve[i - 1U].voltage_v) / span)
+        const double va = curve[i - 1U].voltage_v;
+        const double vb = curve[i].voltage_v;
+        if ((va <= v_exp && vb >= v_exp) || (va >= v_exp && vb <= v_exp)) {
+          const double span = vb - va;
+          const double w    = (std::abs(span) > 1.0e-9)
+                                  ? std::clamp((v_exp - va) / span, 0.0, 1.0)
                                   : 0.0;
           // Interpolate in log10(J) space (exponential diode behavior, P2-1).
           const double la =
@@ -166,7 +168,14 @@ double compute_loss(const simulation_result &sim_res,
         }
       }
       if (!matched && !curve.empty()) {
-        log_j_sim = std::log10(std::max(curve.back().j_total_ma_cm2, 1.0e-9));
+        // Clamp out-of-range experimental voltage to the nearest sweep
+        // endpoint (curve.front() for v_exp < v_min, curve.back() for v_exp >
+        // v_max).
+        const auto &endpoint = (std::abs(v_exp - curve.front().voltage_v) <=
+                                std::abs(v_exp - curve.back().voltage_v))
+                                   ? curve.front()
+                                   : curve.back();
+        log_j_sim = std::log10(std::max(endpoint.j_total_ma_cm2, 1.0e-9));
       }
       const double dl = log_j_sim - std::log10(j_exp);
       jv_err += dl * dl;
@@ -252,17 +261,13 @@ inversion_result parameter_inverter::invert(
   };
   const param_vec u0 = to_logit(x0, lo, hi);
 
-  // Use identical TMM resolution for initial_loss, inner evaluations, and final
-  // loss comparison so loss reduction is apples-to-apples (P1-10).
-  tmm_config eval_tmm      = tmm_cfg;
-  eval_tmm.num_wavelengths = std::min(tmm_cfg.num_wavelengths, 51);
-  eval_tmm.num_u_air       = std::min(tmm_cfg.num_u_air, 32);
-  eval_tmm.num_u_substrate = std::min(tmm_cfg.num_u_substrate, 20);
-  eval_tmm.num_u_waveguide = std::min(tmm_cfg.num_u_waveguide, 24);
-  eval_tmm.num_u_spp       = std::min(tmm_cfg.num_u_spp, 24);
-
+  // Use identical TMM resolution (tmm_cfg) for initial_loss, inner Nelder-Mead
+  // evaluations, and final loss evaluation so optimization objective and
+  // reported initial_loss / best_loss are strictly apples-to-apples (P1-10).
   oled_simulator sim_engine;
   std::atomic<int> total_evals{0};
+
+  auto is_cancelled = [&]() noexcept -> bool { return dd_cfg.is_cancelled(); };
 
   auto evaluate_logit = [&](const param_vec &u_cand) -> double {
     const param_vec p = from_logit(u_cand, lo, hi);
@@ -271,22 +276,20 @@ inversion_result parameter_inverter::invert(
     apply_params(p, eml_idx, st, ep);
     total_evals.fetch_add(1, std::memory_order_relaxed);
     const simulation_result res =
-        sim_engine.run_full_simulation(st, dd_cfg, eval_tmm, ep);
+        sim_engine.run_full_simulation(st, dd_cfg, tmm_cfg, ep);
     return compute_loss(res, target, dd_cfg, p, x0, lo, hi,
                         inv_cfg.map_prior_reg);
   };
 
-  // Evaluate initial loss on full requested tmm_cfg to match final calibrated
-  // loss exactly.
-  {
-    device_stack st0   = initial_stack;
-    exciton_params ep0 = exc_params;
-    apply_params(x0, eml_idx, st0, ep0);
-    const simulation_result sim0 =
-        sim_engine.run_full_simulation(st0, dd_cfg, tmm_cfg, ep0);
-    out.initial_loss = compute_loss(sim0, target, dd_cfg, x0, x0, lo, hi,
-                                    inv_cfg.map_prior_reg);
-  }
+  // Evaluate initial loss on tmm_cfg and retain initial simulation for
+  // monotonic fallback without redundant recomputation.
+  device_stack init_st   = initial_stack;
+  exciton_params init_ep = exc_params;
+  apply_params(x0, eml_idx, init_st, init_ep);
+  simulation_result init_sim =
+      sim_engine.run_full_simulation(init_st, dd_cfg, tmm_cfg, init_ep);
+  out.initial_loss = compute_loss(init_sim, target, dd_cfg, x0, x0, lo, hi,
+                                  inv_cfg.map_prior_reg);
 
   // Generate deterministic space-filling multi-start seeds via Halton sequence
   // (no duplicate x0 restarts for arbitrary num_restarts > 3, P1-10).
@@ -306,7 +309,7 @@ inversion_result parameter_inverter::invert(
   }
 
   const int budget_per_start =
-      std::max(16, inv_cfg.max_evaluations / std::max(n_starts, 1));
+      std::max(1, inv_cfg.max_evaluations / std::max(n_starts, 1));
   std::vector<simplex_vertex> restart_best(static_cast<std::size_t>(n_starts));
 
   auto run_nelder_mead = [&](std::size_t s_idx) {
@@ -315,21 +318,33 @@ inversion_result parameter_inverter::invert(
         1.1; // Unconstrained logit step (never collapses!)
 
     std::array<simplex_vertex, k_dim + 1> simplex{};
+    int local_evals       = 0;
+    bool simplex_complete = true;
+
     simplex[0].u = seed_u;
-    simplex[0].f = evaluate_logit(seed_u);
+    if (!is_cancelled() && local_evals < budget_per_start) {
+      simplex[0].f = evaluate_logit(seed_u);
+      ++local_evals;
+    } else {
+      simplex_complete = false;
+    }
+
     for (int d = 0; d < k_dim; ++d) {
       const auto du   = static_cast<std::size_t>(d);
       param_vec v     = seed_u;
       const double sg = (seed_u[du] > 0.0) ? -1.0 : 1.0;
       v[du] += sg * k_step;
       simplex[du + 1U].u = v;
+      if (is_cancelled() || local_evals >= budget_per_start) {
+        simplex_complete = false;
+        break;
+      }
       simplex[du + 1U].f = evaluate_logit(v);
+      ++local_evals;
     }
 
-    int local_evals = k_dim + 1;
-    while (local_evals < budget_per_start) {
-      if (dd_cfg.cancel_flag != nullptr &&
-          dd_cfg.cancel_flag->load(std::memory_order_relaxed)) {
+    while (simplex_complete && local_evals < budget_per_start) {
+      if (is_cancelled()) {
         break;
       }
 
@@ -366,6 +381,10 @@ inversion_result parameter_inverter::invert(
       ++local_evals;
 
       if (fr < simplex[0].f) {
+        if (is_cancelled() || local_evals >= budget_per_start) {
+          simplex[k_dim] = {ur, fr};
+          break;
+        }
         param_vec ue{};
         for (int d = 0; d < k_dim; ++d) {
           const auto di = static_cast<std::size_t>(d);
@@ -378,6 +397,9 @@ inversion_result parameter_inverter::invert(
       } else if (fr < simplex[k_dim - 1].f) {
         simplex[k_dim] = {ur, fr};
       } else {
+        if (is_cancelled() || local_evals >= budget_per_start) {
+          break;
+        }
         param_vec uc{};
         const bool outside = (fr < worst.f);
         for (int d = 0; d < k_dim; ++d) {
@@ -392,6 +414,9 @@ inversion_result parameter_inverter::invert(
           simplex[k_dim] = {uc, fc};
         } else {
           for (int i = 1; i <= k_dim; ++i) {
+            if (is_cancelled() || local_evals >= budget_per_start) {
+              break;
+            }
             for (int d = 0; d < k_dim; ++d) {
               const auto di = static_cast<std::size_t>(d);
               simplex[static_cast<std::size_t>(i)].u[di] =
@@ -423,30 +448,49 @@ inversion_result parameter_inverter::invert(
                          return a.f < b.f;
                        });
 
-  const param_vec best_x = from_logit(best_it->u, lo, hi);
-  device_stack cal_st    = initial_stack;
-  exciton_params cal_ep  = exc_params;
-  apply_params(best_x, eml_idx, cal_st, cal_ep);
-  cal_st.layers[static_cast<std::size_t>(eml_idx)].material.provenance =
-      "m6_inverted_calibration";
+  if (is_cancelled()) {
+    out.success             = false;
+    out.best_loss           = std::min(out.initial_loss, best_it->f);
+    out.evaluations         = total_evals.load();
+    out.fitted_mu_h_m2_vs   = std::pow(10.0, x0[0]);
+    out.fitted_mu_e_m2_vs   = std::pow(10.0, x0[1]);
+    out.fitted_langevin_eta = std::pow(10.0, x0[2]);
+    out.fitted_k_tta_m3_s   = std::pow(10.0, x0[3]);
+    out.fitted_plqy         = x0[4];
+    out.calibrated_stack    = std::move(init_st);
+    out.calibrated_sim      = std::move(init_sim);
+    out.message             = "Parameter inversion cancelled";
+    const auto t_end        = std::chrono::steady_clock::now();
+    out.elapsed_ms =
+        std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    return out;
+  }
 
-  // Final full-resolution evaluation matching initial_loss resolution.
-  simulation_result final_sim =
-      sim_engine.run_full_simulation(cal_st, dd_cfg, tmm_cfg, cal_ep);
-  double final_loss = compute_loss(final_sim, target, dd_cfg, best_x, x0, lo,
-                                   hi, inv_cfg.map_prior_reg);
+  param_vec chosen_x = x0;
+  device_stack cal_st;
+  simulation_result final_sim;
+  double final_loss = out.initial_loss;
 
-  // If full-resolution initial x0 happened to outperform due to tiny budget,
-  // retain x0 so best_loss <= initial_loss is guaranteed monotonically.
-  param_vec chosen_x = best_x;
-  if (final_loss > out.initial_loss) {
-    device_stack st0   = initial_stack;
-    exciton_params ep0 = exc_params;
-    apply_params(x0, eml_idx, st0, ep0);
-    auto sim0 = sim_engine.run_full_simulation(st0, dd_cfg, tmm_cfg, ep0);
-    if (sim0.success) {
-      cal_st     = std::move(st0);
-      final_sim  = std::move(sim0);
+  if (std::isfinite(best_it->f) && best_it->f < out.initial_loss) {
+    const param_vec best_x = from_logit(best_it->u, lo, hi);
+    cal_st                 = initial_stack;
+    exciton_params cal_ep  = exc_params;
+    apply_params(best_x, eml_idx, cal_st, cal_ep);
+    cal_st.layers[static_cast<std::size_t>(eml_idx)].material.provenance =
+        "m6_inverted_calibration";
+
+    final_sim = sim_engine.run_full_simulation(cal_st, dd_cfg, tmm_cfg, cal_ep);
+    final_loss = compute_loss(final_sim, target, dd_cfg, best_x, x0, lo, hi,
+                              inv_cfg.map_prior_reg);
+    chosen_x   = best_x;
+  }
+
+  // Retain initial x0 whenever it matches or outperforms the candidate so
+  // best_loss <= initial_loss is guaranteed monotonically without re-running.
+  if (!final_sim.success || final_loss > out.initial_loss) {
+    if (init_sim.success) {
+      cal_st     = std::move(init_st);
+      final_sim  = std::move(init_sim);
       final_loss = out.initial_loss;
       chosen_x   = x0;
     }

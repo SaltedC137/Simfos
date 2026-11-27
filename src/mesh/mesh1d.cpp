@@ -13,77 +13,82 @@ namespace {
 
 constexpr int k_max_cells_per_layer = 2000;
 
-// Builds symmetric geometric-graded cell widths inside a single layer of length
-// thick_m (DEVSIM / SIMsalabim style): starts at h_left / h_right on ends and
-// grows by factor <= max_grading toward layer interior up to h_bulk.
+// Builds geometric-graded cell widths inside a single layer of length thick_m:
+//   w_i = min(h_cap, h_left * r^i, h_right * r^(n - 1 - i))
+// Because each envelope changes by at most factor r between adjacent cells,
+// their pointwise minimum guarantees max(w_{i+1}/w_i, w_i/w_{i+1}) <= r
+// everywhere with exact total sum == thick_m and zero center absorption jump.
 std::vector<double> build_geometric_layer_widths(double thick_m, double h_left,
                                                  double h_right, double h_bulk,
                                                  double max_grading,
                                                  int min_cells) {
-  const double r    = std::clamp(max_grading, 1.05, 1.5);
-  const double hmax = std::max({h_left, h_right, h_bulk});
+  const double r  = std::clamp(max_grading, 1.05, 2.0);
+  const double hl = std::clamp(h_left, 1.0e-12, thick_m);
+  const double hr = std::clamp(h_right, 1.0e-12, thick_m);
+  const double hb = std::max(h_bulk, 1.0e-12);
 
-  // Grow from both ends simultaneously until meeting at the interior.
-  std::vector<double> left_w;
-  std::vector<double> right_w;
-  double acc_l = 0.0;
-  double acc_r = 0.0;
-  double hl    = std::clamp(h_left, 1.0e-11, 0.5 * thick_m);
-  double hr    = std::clamp(h_right, 1.0e-11, 0.5 * thick_m);
+  std::vector<double> scratch;
+  auto sum_with_cap = [&](int n_cells, double h_cap) -> double {
+    scratch.resize(static_cast<std::size_t>(n_cells));
+    double cur = hl;
+    for (int i = 0; i < n_cells; ++i) {
+      scratch[static_cast<std::size_t>(i)] = std::min(h_cap, cur);
+      cur                                  = std::min(h_cap, cur * r);
+    }
+    double total = 0.0;
+    cur          = hr;
+    for (int i = n_cells - 1; i >= 0; --i) {
+      const double w = std::min(scratch[static_cast<std::size_t>(i)], cur);
+      scratch[static_cast<std::size_t>(i)] = w;
+      total += w;
+      cur = std::min(h_cap, cur * r);
+    }
+    return total;
+  };
 
-  while (acc_l + acc_r + hl + hr < thick_m &&
-         static_cast<int>(left_w.size() + right_w.size()) + 2 <
-             k_max_cells_per_layer) {
-    left_w.push_back(hl);
-    right_w.push_back(hr);
-    acc_l += hl;
-    acc_r += hr;
-    hl = std::min(hmax, hl * r);
-    hr = std::min(hmax, hr * r);
-  }
-
-  const double rem = thick_m - acc_l - acc_r;
-  std::vector<double> widths;
-  widths.reserve(left_w.size() + right_w.size() + 3U);
-  for (double w : left_w) {
-    widths.push_back(w);
-  }
-  if (rem > 0.0) {
-    const double ref_h = (!left_w.empty() && !right_w.empty())
-                             ? 0.5 * (left_w.back() + right_w.back())
-                             : hmax;
-    if (rem > 1.35 * ref_h) {
-      const int n_mid = std::max(
-          2, static_cast<int>(std::ceil(rem / std::max(ref_h, 1.0e-12))));
-      const double hm = rem / static_cast<double>(n_mid);
-      for (int k = 0; k < n_mid; ++k) {
-        widths.push_back(hm);
-      }
-    } else if (rem > 0.65 * ref_h || left_w.empty()) {
-      widths.push_back(rem);
+  int n_cells = std::clamp(min_cells, 1, k_max_cells_per_layer);
+  if (sum_with_cap(n_cells, hb) < thick_m) {
+    int n_lo = n_cells;
+    int n_hi = n_cells;
+    while (n_hi < k_max_cells_per_layer && sum_with_cap(n_hi, hb) < thick_m) {
+      n_lo = n_hi;
+      n_hi = std::min(k_max_cells_per_layer, n_hi * 2);
+    }
+    if (sum_with_cap(n_hi, hb) < thick_m) {
+      n_cells = k_max_cells_per_layer;
     } else {
-      widths.back() += 0.5 * rem;
-      right_w.back() += 0.5 * rem;
+      while (n_lo + 1 < n_hi) {
+        const int mid = n_lo + (n_hi - n_lo) / 2;
+        if (sum_with_cap(mid, hb) >= thick_m) {
+          n_hi = mid;
+        } else {
+          n_lo = mid;
+        }
+      }
+      n_cells = n_hi;
     }
   }
-  for (auto it = right_w.rbegin(); it != right_w.rend(); ++it) {
-    widths.push_back(*it);
-  }
 
-  if (static_cast<int>(widths.size()) < min_cells) {
-    widths.assign(static_cast<std::size_t>(min_cells),
-                  thick_m / static_cast<double>(min_cells));
+  double c_lo = 0.0;
+  double c_hi = std::max(hb, thick_m / static_cast<double>(n_cells));
+  while (sum_with_cap(n_cells, c_hi) < thick_m && c_hi < thick_m * 4.0) {
+    c_hi *= 2.0;
   }
-
-  double sum = 0.0;
-  for (double w : widths) {
-    sum += w;
+  for (int iter = 0; iter < 60; ++iter) {
+    const double mid = 0.5 * (c_lo + c_hi);
+    if (sum_with_cap(n_cells, mid) < thick_m) {
+      c_lo = mid;
+    } else {
+      c_hi = mid;
+    }
   }
+  const double h_cap = 0.5 * (c_lo + c_hi);
+  const double sum   = sum_with_cap(n_cells, h_cap);
   const double scale = thick_m / std::max(sum, 1.0e-30);
-  for (double &w : widths) {
+  for (double &w : scratch) {
     w *= scale;
   }
-  return widths;
+  return scratch;
 }
 
 void finalize_mesh_geometry(mesh_1d &m, std::size_t num_layers) {
@@ -159,6 +164,86 @@ void smooth_layer_widths(std::vector<double> &widths, double target_length_m,
   for (double &w : widths) {
     w *= scale;
   }
+}
+
+std::vector<double> build_tanh_layer_widths(double thick_m, double h_left,
+                                            double h_right, double h_bulk,
+                                            double max_grading, int min_cells) {
+  const double r          = std::clamp(max_grading, 1.05, 2.0);
+  const double h_edge_eff = std::min(h_left, h_right);
+  const double h_avg      = 0.5 * (h_edge_eff + h_bulk);
+  int n_cells             = std::clamp(
+      static_cast<int>(std::ceil(thick_m / std::max(h_avg, 1.0e-12))),
+      min_cells, k_max_cells_per_layer);
+
+  auto gen_tanh = [&](int nc, double alpha) -> std::vector<double> {
+    std::vector<double> ws;
+    ws.reserve(static_cast<std::size_t>(nc));
+    const double tanh_a = (alpha > 1.0e-6) ? std::tanh(alpha) : 1.0;
+    double prev_xi      = 0.0;
+    for (int k = 1; k <= nc; ++k) {
+      double xi = static_cast<double>(k) / static_cast<double>(nc);
+      if (alpha > 1.0e-6) {
+        const double s = -1.0 + 2.0 * xi;
+        xi             = 0.5 * (1.0 + std::tanh(alpha * s) / tanh_a);
+      }
+      if (k == nc) {
+        xi = 1.0;
+      }
+      ws.push_back((xi - prev_xi) * thick_m);
+      prev_xi = xi;
+    }
+    return ws;
+  };
+
+  auto max_adj_ratio = [](const std::vector<double> &ws) -> double {
+    double mr = 1.0;
+    for (std::size_t i = 0; i + 1U < ws.size(); ++i) {
+      mr = std::max(mr, std::max(ws[i + 1U] / ws[i], ws[i] / ws[i + 1U]));
+    }
+    return mr;
+  };
+
+  std::vector<double> layer_widths;
+  for (int grow = 0; grow < 25; ++grow) {
+    const double uniform_h = thick_m / static_cast<double>(n_cells);
+    if (uniform_h <= h_edge_eff * 1.0001) {
+      layer_widths.assign(static_cast<std::size_t>(n_cells), uniform_h);
+      break;
+    }
+    // Solve exact tanh stretching parameter alpha so first cell matches
+    // h_edge_eff without under/over-clustering.
+    double a_lo = 0.0;
+    double a_hi = 6.0;
+    for (int it = 0; it < 40; ++it) {
+      const double mid = 0.5 * (a_lo + a_hi);
+      const double s1  = -1.0 + 2.0 / static_cast<double>(n_cells);
+      const double w0 =
+          0.5 * (1.0 + std::tanh(mid * s1) / std::tanh(mid)) * thick_m;
+      if (w0 > h_edge_eff) {
+        a_lo = mid;
+      } else {
+        a_hi = mid;
+      }
+    }
+    layer_widths = gen_tanh(n_cells, 0.5 * (a_lo + a_hi));
+    const double max_w =
+        *std::max_element(layer_widths.begin(), layer_widths.end());
+    if (max_adj_ratio(layer_widths) <= r && max_w <= h_bulk * 1.5) {
+      break;
+    }
+    const int n_next = std::min(
+        k_max_cells_per_layer,
+        std::max(n_cells + 1, static_cast<int>(std::ceil(n_cells * 1.25))));
+    if (n_next == n_cells) {
+      return build_geometric_layer_widths(thick_m, h_left, h_right, h_bulk, r,
+                                          min_cells);
+    }
+    n_cells = n_next;
+  }
+
+  smooth_layer_widths(layer_widths, thick_m, r);
+  return layer_widths;
 }
 
 } // namespace
@@ -270,66 +355,109 @@ mesh_1d build_heterojunction_mesh(const device_stack &stack,
         std::min(h_target, thick_m / static_cast<double>(min_cells));
   }
 
-  for (std::size_t a = 0; a < n_act; ++a) {
-    const int layer_idx  = active_indices[a];
-    const auto &layer    = stack.layers[static_cast<std::size_t>(layer_idx)];
-    const double thick_m = layer.thickness_nm * constants::nm_to_m;
-
-    const double h_left  = (a > 0U)
-                               ? std::min(layer_h_edge[a], layer_h_edge[a - 1U])
-                               : layer_h_edge[a];
-    const double h_right = (a + 1U < n_act)
-                               ? std::min(layer_h_edge[a], layer_h_edge[a + 1U])
-                               : layer_h_edge[a];
-
-    std::vector<double> layer_widths;
-    if (cfg.mesh_mode == mesh_grading_mode::uniform) {
-      const double h_u = std::max(
-          std::min({h_max_m, h_left * max_grading, h_right * max_grading}),
-          h_min_m * 0.5);
-      const int n_cells = std::clamp(
-          static_cast<int>(std::ceil(thick_m / std::max(h_u, 1.0e-12))),
+  std::vector<std::vector<double>> per_layer_widths(n_act);
+  if (cfg.mesh_mode == mesh_grading_mode::uniform) {
+    // Global cross-layer uniform cell count relaxation so adjacent thin/thick
+    // layers strictly obey max_grading across every heterointerface.
+    std::vector<int> n_cells(n_act, min_cells);
+    std::vector<double> u_w(n_act, h_max_m);
+    for (std::size_t a = 0; a < n_act; ++a) {
+      const double thick_m =
+          stack.layers[static_cast<std::size_t>(active_indices[a])]
+              .thickness_nm *
+          constants::nm_to_m;
+      n_cells[a] = std::clamp(
+          static_cast<int>(std::ceil(thick_m / std::max(h_max_m, 1.0e-12))),
           min_cells, k_max_cells_per_layer);
-      layer_widths.assign(static_cast<std::size_t>(n_cells),
-                          thick_m / static_cast<double>(n_cells));
-    } else if (cfg.mesh_mode == mesh_grading_mode::geometric_interface ||
-               cfg.mesh_mode == mesh_grading_mode::debye_adaptive) {
-      layer_widths = build_geometric_layer_widths(
-          thick_m, h_left, h_right, h_max_m, max_grading, min_cells);
-    } else {
-      // tanh_interface smooth clustering with grading-ratio smoothing.
-      const double h_edge_eff = std::min(h_left, h_right);
-      const double h_avg      = 0.5 * (h_edge_eff + h_max_m);
-      const int n_cells       = std::clamp(
-          static_cast<int>(std::ceil(thick_m / std::max(h_avg, 1.0e-12))),
-          min_cells, k_max_cells_per_layer);
-
-      const double uniform_h = thick_m / static_cast<double>(n_cells);
-      double alpha           = 0.0;
-      if (uniform_h > h_edge_eff * 1.15) {
-        const double ratio = std::clamp(uniform_h / h_edge_eff, 1.0, 12.0);
-        alpha              = std::clamp(std::acosh(ratio) * 0.9, 0.2, 2.8);
-      }
-      const double tanh_alpha = (alpha > 1.0e-6) ? std::tanh(alpha) : 1.0;
-
-      layer_widths.reserve(static_cast<std::size_t>(n_cells));
-      double prev_xi = 0.0;
-      for (int k = 1; k <= n_cells; ++k) {
-        double xi = static_cast<double>(k) / static_cast<double>(n_cells);
-        if (alpha > 1.0e-6) {
-          const double s = -1.0 + 2.0 * xi;
-          xi             = 0.5 * (1.0 + std::tanh(alpha * s) / tanh_alpha);
+      u_w[a] = thick_m / static_cast<double>(n_cells[a]);
+    }
+    for (std::size_t pass = 0; pass < 2U * n_act + 4U; ++pass) {
+      bool changed = false;
+      for (std::size_t a = 0; a + 1U < n_act; ++a) {
+        const double thick_l =
+            stack.layers[static_cast<std::size_t>(active_indices[a])]
+                .thickness_nm *
+            constants::nm_to_m;
+        const double thick_r =
+            stack.layers[static_cast<std::size_t>(active_indices[a + 1U])]
+                .thickness_nm *
+            constants::nm_to_m;
+        if (u_w[a + 1U] > u_w[a] * max_grading &&
+            n_cells[a + 1U] < k_max_cells_per_layer) {
+          n_cells[a + 1U] = std::clamp(
+              static_cast<int>(std::ceil(thick_r / (u_w[a] * max_grading))),
+              min_cells, k_max_cells_per_layer);
+          u_w[a + 1U] = thick_r / static_cast<double>(n_cells[a + 1U]);
+          changed     = true;
         }
-        if (k == n_cells) {
-          xi = 1.0;
+        if (u_w[a] > u_w[a + 1U] * max_grading &&
+            n_cells[a] < k_max_cells_per_layer) {
+          n_cells[a] = std::clamp(
+              static_cast<int>(std::ceil(thick_l / (u_w[a + 1U] * max_grading))),
+              min_cells, k_max_cells_per_layer);
+          u_w[a]  = thick_l / static_cast<double>(n_cells[a]);
+          changed = true;
         }
-        layer_widths.push_back((xi - prev_xi) * thick_m);
-        prev_xi = xi;
       }
-      smooth_layer_widths(layer_widths, thick_m, max_grading);
+      if (!changed) {
+        break;
+      }
+    }
+    for (std::size_t a = 0; a < n_act; ++a) {
+      per_layer_widths[a].assign(static_cast<std::size_t>(n_cells[a]), u_w[a]);
+    }
+  } else {
+    std::vector<double> h_if(n_act > 1U ? n_act - 1U : 0U, h_min_m);
+    for (std::size_t a = 0; a + 1U < n_act; ++a) {
+      h_if[a] = std::min(layer_h_edge[a], layer_h_edge[a + 1U]);
     }
 
-    for (double w : layer_widths) {
+    auto build_one_layer = [&](std::size_t a) -> std::vector<double> {
+      const double thick_m =
+          stack.layers[static_cast<std::size_t>(active_indices[a])]
+              .thickness_nm *
+          constants::nm_to_m;
+      const double h_left  = (a > 0U) ? h_if[a - 1U] : layer_h_edge[a];
+      const double h_right = (a + 1U < n_act) ? h_if[a] : layer_h_edge[a];
+      if (cfg.mesh_mode == mesh_grading_mode::geometric_interface ||
+          cfg.mesh_mode == mesh_grading_mode::debye_adaptive) {
+        return build_geometric_layer_widths(thick_m, h_left, h_right, h_max_m,
+                                            max_grading, min_cells);
+      }
+      return build_tanh_layer_widths(thick_m, h_left, h_right, h_max_m,
+                                     max_grading, min_cells);
+    };
+
+    for (std::size_t a = 0; a < n_act; ++a) {
+      per_layer_widths[a] = build_one_layer(a);
+    }
+
+    // Cross-layer interface grading enforcement for asymmetric thin/thick
+    // adjacent layers (e.g. 3 nm / 60 nm / 10 nm).
+    for (int pass = 0; pass < 16; ++pass) {
+      bool changed = false;
+      for (std::size_t a = 0; a + 1U < n_act; ++a) {
+        const double w_l = per_layer_widths[a].back();
+        const double w_r = per_layer_widths[a + 1U].front();
+        if (w_r > w_l * max_grading) {
+          h_if[a]                  = std::min(h_if[a], w_l * max_grading * 0.999);
+          per_layer_widths[a + 1U] = build_one_layer(a + 1U);
+          changed                  = true;
+        } else if (w_l > w_r * max_grading) {
+          h_if[a]             = std::min(h_if[a], w_r * max_grading * 0.999);
+          per_layer_widths[a] = build_one_layer(a);
+          changed             = true;
+        }
+      }
+      if (!changed) {
+        break;
+      }
+    }
+  }
+
+  for (std::size_t a = 0; a < n_act; ++a) {
+    const int layer_idx = active_indices[a];
+    for (double w : per_layer_widths[a]) {
       m.dz_m.push_back(w);
       m.layer_of_cell.push_back(layer_idx);
     }

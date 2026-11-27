@@ -19,7 +19,9 @@ inline constexpr double nm_to_m             = 1.0e-9; // nm -> m
 inline constexpr double a_m2_to_ma_cm2      = 0.1;    // A/m^2 -> mA/cm^2
 inline constexpr double default_temperature = 300.0;  // [K]
 inline constexpr double log_theta_min       = -220.0;
-inline constexpr double log_theta_max       = -1.0e-4;
+inline constexpr double log_theta_max       = -1.0e-7;
+inline constexpr double plqy_min            = 0.005;
+inline constexpr double plqy_max            = 1.0;
 
 [[nodiscard]] inline double thermal_voltage(double temperature_k) noexcept {
   return (boltzmann_constant * temperature_k) / elementary_charge;
