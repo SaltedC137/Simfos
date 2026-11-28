@@ -1,1 +1,53 @@
+# Build directories & CMake / Ninja / vcpkg artifacts
+build/
+out/
+cmake-build-*/
+vcpkg_installed/
+CMakeUserPresets.json
+compile_commands.json
+Testing/
+
+# Compiled binaries, objects & libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.d
+*.cubin
+*.fatbin
+*.ptx
+
+# Clangd / compiler / IDE caches & local settings
+.cache/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python / pybind11 / pytest caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Downloaded benchmark datasets, private docs & generated outputs
+data/
+output/
 docs/
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

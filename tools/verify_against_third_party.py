@@ -42,7 +42,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PYBIND_CUDA = ROOT / "build" / "cuda" / "python"
 PYBIND_REL = ROOT / "build" / "release" / "python"
 sys.path.insert(0, str(PYBIND_CUDA if PYBIND_CUDA.is_dir() else PYBIND_REL))
-import oled_simulator_cpp as sim  # noqa: E402
+import oled_simulator_cpp as sim  # type: ignore # noqa: E402
 
 Q_E = 1.602176634e-19
 K_B = 1.380649e-23
