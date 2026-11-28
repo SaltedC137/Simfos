@@ -52,6 +52,29 @@ bool banded_lu_solver::factorize() {
     return true;
   }
   const std::size_t kv = kl_ + ku_;
+
+  // Compute matrix infinity-entry scale for scale-invariant relative pivot
+  // threshold (replaces hardcoded 1e-30 so 1e-40 equilibrated/scaled blocks
+  // factorize accurately).
+  double a_max = 0.0;
+  for (std::size_t j = 0; j < n_; ++j) {
+    const std::size_t r_lo = (j > ku_) ? (j - ku_) : 0U;
+    const std::size_t r_hi = std::min(n_ - 1U, j + kl_);
+    for (std::size_t i = r_lo; i <= r_hi; ++i) {
+      const double av = std::abs(ab_[band_index(kv + i - j, j)]);
+      if (!std::isfinite(av)) {
+        factored_ = false;
+        return false;
+      }
+      a_max = std::max(a_max, av);
+    }
+  }
+  if (a_max == 0.0) {
+    factored_ = false;
+    return false;
+  }
+  piv_tol_ = std::max(1.0e-300, 1.0e-15 * a_max);
+
   for (std::size_t j = 0; j < n_; ++j) {
     const std::size_t row_max = std::min(n_ - 1U, j + kl_);
     // Find pivot in column j among rows [j .. row_max].
@@ -64,7 +87,7 @@ bool banded_lu_solver::factorize() {
         piv_row = i;
       }
     }
-    if (!std::isfinite(piv_abs) || piv_abs < 1.0e-30) {
+    if (!std::isfinite(piv_abs) || piv_abs < piv_tol_) {
       factored_ = false;
       return false;
     }
@@ -128,7 +151,7 @@ bool banded_lu_solver::solve_factored(const double *rhs, double *x) const {
       sum -= ab_[band_index(kv + j - c, c)] * x[c];
     }
     const double diag = ab_[band_index(kv, j)];
-    if (std::abs(diag) < 1.0e-30 || !std::isfinite(diag)) {
+    if (std::abs(diag) < piv_tol_ || !std::isfinite(diag)) {
       return false;
     }
     x[j] = sum / diag;
@@ -223,12 +246,31 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
     x.resize(n);
     x.zero();
   }
-  const int m = std::max(1, std::min<int>(restart, static_cast<int>(n)));
-  const double b_norm = std::max(b.norm_l2(), 1.0e-30);
+  const int m         = std::max(1, std::min<int>(restart, static_cast<int>(n)));
+  const auto mu       = static_cast<std::size_t>(m);
+  const double b_norm = std::max(b.norm_l2(), 1.0e-300);
   const double tol    = std::max(abs_tol, rel_tol * b_norm);
 
+  // Hoist Arnoldi basis and Hessenberg buffers outside the restart loop so
+  // restarts incur zero repeated heap allocations.
   vector r(n), w(n), z(n);
-  int total_iters = 0;
+  std::vector<vector> v(mu + 1U);
+  for (auto &vj : v) {
+    vj.resize(n);
+  }
+  std::vector<double> h((mu + 1U) * mu, 0.0);
+  std::vector<double> cs(mu, 0.0);
+  std::vector<double> sn(mu, 0.0);
+  std::vector<double> g(mu + 1U, 0.0);
+  std::vector<double> y(mu, 0.0);
+
+  auto h_at = [&](int row, int col) -> double & {
+    return h[static_cast<std::size_t>(col) * (mu + 1U) +
+             static_cast<std::size_t>(row)];
+  };
+
+  constexpr double k_dgks_eta = 0.70710678118654752440; // 1 / sqrt(2)
+  int total_iters             = 0;
 
   while (total_iters < max_iters) {
     op.mult(x, w);
@@ -240,21 +282,12 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
       return res;
     }
 
-    std::vector<vector> v(static_cast<std::size_t>(m + 1));
-    v[0] = r;
-    v[0].scale(1.0 / beta);
-
-    std::vector<double> h(static_cast<std::size_t>((m + 1) * m), 0.0);
-    std::vector<double> cs(static_cast<std::size_t>(m), 0.0);
-    std::vector<double> sn(static_cast<std::size_t>(m), 0.0);
-    const auto mu = static_cast<std::size_t>(m);
-    std::vector<double> g(mu + 1U, 0.0);
-    g[0]      = beta;
-
-    auto h_at = [&](int row, int col) -> double & {
-      return h[static_cast<std::size_t>(col) * (mu + 1U) +
-               static_cast<std::size_t>(row)];
-    };
+    v[0].assign_axpby(1.0 / beta, r, 0.0, r);
+    std::fill(h.begin(), h.end(), 0.0);
+    std::fill(cs.begin(), cs.end(), 0.0);
+    std::fill(sn.begin(), sn.end(), 0.0);
+    std::fill(g.begin(), g.end(), 0.0);
+    g[0]       = beta;
 
     int k_done = 0;
     for (int j = 0; j < m && total_iters < max_iters; ++j) {
@@ -267,6 +300,8 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
         op.mult(v[ju], w);
       }
 
+      const double w_norm_before = w.norm_l2();
+
       // Modified Gram-Schmidt orthogonalization.
       for (int i = 0; i <= j; ++i) {
         const auto iu    = static_cast<std::size_t>(i);
@@ -274,14 +309,27 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
         h_at(i, j)       = hij;
         w.axpy(-hij, v[iu]);
       }
-      const double h_sub = w.norm_l2();
-      h_at(j + 1, j)     = h_sub;
+      double h_sub = w.norm_l2();
 
-      if (h_sub > 1.0e-15) {
-        v[ju + 1U] = w;
-        v[ju + 1U].scale(1.0 / h_sub);
+      // DGKS selective second re-orthogonalization when severe cancellation
+      // occurs, preserving machine-precision Arnoldi basis orthogonality on
+      // ill-conditioned operators.
+      if (h_sub < k_dgks_eta * w_norm_before) {
+        for (int i = 0; i <= j; ++i) {
+          const auto iu    = static_cast<std::size_t>(i);
+          const double dh  = w.dot(v[iu]);
+          h_at(i, j)      += dh;
+          w.axpy(-dh, v[iu]);
+        }
+        h_sub = w.norm_l2();
+      }
+      h_at(j + 1, j) = h_sub;
+
+      const double breakdown_tol =
+          std::max(1.0e-300, 1.0e-14 * std::max(w_norm_before, 1.0));
+      if (h_sub > breakdown_tol) {
+        v[ju + 1U].assign_axpby(1.0 / h_sub, w, 0.0, w);
       } else {
-        v[ju + 1U].resize(n);
         v[ju + 1U].zero();
       }
 
@@ -299,7 +347,7 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
       const double a     = h_at(j, j);
       const double b_val = h_at(j + 1, j);
       const double denom = std::hypot(a, b_val);
-      if (denom > 1.0e-30) {
+      if (denom > 1.0e-300) {
         cs[ju] = a / denom;
         sn[ju] = b_val / denom;
       } else {
@@ -324,14 +372,19 @@ gmres_solver::solve(const linear_operator &op, const vector &b, vector &x,
     }
 
     // Back-solve upper triangular H(0:k_done, 0:k_done) * y = g(0:k_done).
-    std::vector<double> y(static_cast<std::size_t>(k_done), 0.0);
+    std::fill(y.begin(), y.begin() + k_done, 0.0);
+    double h_diag_max = 0.0;
+    for (int i = 0; i < k_done; ++i) {
+      h_diag_max = std::max(h_diag_max, std::abs(h_at(i, i)));
+    }
+    const double h_tol = std::max(1.0e-300, 1.0e-15 * h_diag_max);
     for (int i = k_done - 1; i >= 0; --i) {
       double sum = g[static_cast<std::size_t>(i)];
       for (int j = i + 1; j < k_done; ++j) {
         sum -= h_at(i, j) * y[static_cast<std::size_t>(j)];
       }
       const double diag = h_at(i, i);
-      if (std::abs(diag) > 1.0e-30) {
+      if (std::abs(diag) > h_tol) {
         y[static_cast<std::size_t>(i)] = sum / diag;
       }
     }

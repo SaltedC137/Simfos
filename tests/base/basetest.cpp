@@ -9,8 +9,13 @@ using Catch::Detail::Approx;
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <limits>
+#include <mutex>
 #include <numbers>
+#include <set>
+#include <thread>
 #include <vector>
 
 #include "base/constants.hpp"
@@ -240,7 +245,7 @@ TEST_CASE("Pasveer EGDM has no divergence near sigma_hat=1.78 and Langevin "
   REQUIRE(std::abs(r_eq) <= scale * 1.0e6);
 }
 
-TEST_CASE("MFEM-style memory state machine and unified task scheduler",
+TEST_CASE("Memory state machine and unified task scheduler",
           "[base][memory][scheduler]") {
   auto &mm          = sim::base::memory_manager::instance();
   const auto before = mm.stats();
@@ -330,4 +335,76 @@ TEST_CASE("MFEM-style memory state machine and unified task scheduler",
   sim::utils::set_log_level(sim::utils::log_level::warning);
   REQUIRE(sim::utils::get_log_level() == sim::utils::log_level::warning);
   sim::utils::set_log_level(prev);
+}
+
+TEST_CASE("memory<T> strong exception safety, managed memory, and TBB "
+          "max_threads task_arena concurrency cap",
+          "[base][memory][scheduler][concurrency]") {
+  // 1. Strong exception safety on overflow allocation preserves existing data.
+  {
+    sim::base::memory<double> buf(32U);
+    for (std::size_t i = 0; i < 32U; ++i) {
+      buf.host_write()[i] = 10.0 + static_cast<double>(i);
+    }
+    const std::size_t overflow_cnt =
+        (std::numeric_limits<std::size_t>::max() / sizeof(double)) + 1U;
+    REQUIRE_THROWS_AS(buf.allocate(overflow_cnt), std::bad_alloc);
+    REQUIRE(buf.capacity() == 32U);
+    REQUIRE(buf.is_host_valid());
+    REQUIRE(buf.host_read()[15] == Approx(25.0));
+  }
+
+  // 2. memory_type::managed allocates cleanly and supports host read/write.
+  {
+    sim::base::memory<double> mgd(64U, sim::base::memory_type::managed);
+    REQUIRE(mgd.capacity() == 64U);
+    REQUIRE(mgd.is_host_valid());
+    double *p = mgd.host_write();
+    for (std::size_t i = 0; i < 64U; ++i) {
+      p[i] = static_cast<double>(i) * 3.0;
+    }
+    REQUIRE(mgd.host_read()[21] == Approx(63.0));
+  }
+
+  // 3. TBB max_threads concurrency cap via dedicated tbb::task_arena.
+  auto &sched             = sim::base::task_scheduler::instance();
+  const auto orig_backend = sched.active_backend();
+  const auto orig_threads = sched.max_threads();
+
+  constexpr std::size_t k_cap = 2U;
+  sched.configure(sim::base::exec_backend::cpu_tbb, k_cap);
+  REQUIRE(sched.max_threads() == k_cap);
+
+  std::atomic<int> in_flight{0};
+  std::atomic<int> peak_in_flight{0};
+  std::mutex tid_mtx;
+  std::set<std::thread::id> seen_tids;
+
+  sched.parallel_for(0U, 24U, [&](std::size_t /*i*/) {
+    const int cur = in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int prev      = peak_in_flight.load(std::memory_order_relaxed);
+    while (cur > prev && !peak_in_flight.compare_exchange_weak(
+                             prev, cur, std::memory_order_relaxed)) {
+    }
+    {
+      const std::scoped_lock lock(tid_mtx);
+      seen_tids.insert(std::this_thread::get_id());
+    }
+    // Nested parallel_for inside isolated TBB arena must not spawn or corrupt
+    // thread-local nesting depth.
+    REQUIRE(sim::base::task_scheduler::in_parallel_region());
+    int inner_sum = 0;
+    sched.parallel_for(0U, 4U, [&](std::size_t j) {
+      inner_sum += static_cast<int>(j);
+    });
+    REQUIRE(inner_sum == 6);
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    in_flight.fetch_sub(1, std::memory_order_acq_rel);
+  });
+
+  REQUIRE(peak_in_flight.load() <= static_cast<int>(k_cap));
+  REQUIRE(seen_tids.size() <= k_cap);
+
+  // Restore original scheduler configuration.
+  sched.configure(orig_backend, orig_threads);
 }

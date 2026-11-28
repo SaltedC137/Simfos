@@ -10,7 +10,7 @@
 #include "utils/log.hpp"       // IWYU pragma: export
 #include "utils/mathutils.hpp" // IWYU pragma: export
 
-// Base types, physical constants, constitutive models, MFEM-style memory
+
 // state machine, and unified task scheduler
 #include "base/constants.hpp"    // IWYU pragma: export
 #include "base/constitutive.hpp" // IWYU pragma: export
@@ -21,7 +21,7 @@
 // 1D heterojunction TCAD mesh
 #include "mesh/mesh1d.hpp" // IWYU pragma: export
 
-// MFEM / libCEED-inspired linear algebra library & direct/iterative solvers
+
 #include "linalg/blocktridiagonal.hpp" // IWYU pragma: export
 #include "linalg/operator.hpp"         // IWYU pragma: export
 #include "linalg/solvers.hpp"          // IWYU pragma: export

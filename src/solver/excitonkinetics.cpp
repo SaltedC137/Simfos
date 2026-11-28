@@ -122,7 +122,7 @@ exciton_result exciton_kinetics_solver::solve(
     const device_stack &stack, const dd_result &electrical,
     const tmm_result &optical, const exciton_params &params) const {
   exciton_result res{};
-  if (stack.layers.empty() || !optical.success) {
+  if (params.is_cancelled() || stack.layers.empty() || !optical.success) {
     return res;
   }
 
@@ -277,6 +277,10 @@ exciton_result exciton_kinetics_solver::solve(
 
   double eqe_max_val = 0.0;
   for (int i = 0; i < n_pts; ++i) {
+    if (params.is_cancelled()) {
+      res.success = false;
+      return res;
+    }
     const double log_j =
         -3.0 + (5.7 * static_cast<double>(i) / static_cast<double>(n_pts - 1));
     const double j_ma_cm2 = std::pow(10.0, log_j);

@@ -1,6 +1,6 @@
 /**
  * @file operator.hpp
- * @brief MFEM-style linear operator & libCEED-inspired quadrature-point
+ * @brief  linear operator & libCEED-inspired quadrature-point
  *        matrix-free operator abstraction (namespace sim::linalg)
  */
 #pragma once
@@ -12,7 +12,7 @@
 
 namespace sim::linalg {
 
-// Abstract linear operator y = A * x (inspired by mfem::Operator).
+// Abstract linear operator y = A * x .
 class linear_operator {
 public:
   linear_operator(std::size_t height, std::size_t width) noexcept

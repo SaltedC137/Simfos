@@ -1,7 +1,8 @@
 /**
  * @file scheduler.hpp
- * @brief Unified MFEM/libCEED-inspired backend & task scheduler with nested
- *        parallelism guard and cooperative cancellation (namespace sim::base)
+ * @brief backend & task scheduler with nested
+ *        parallelism guard, dedicated TBB task_arena concurrency cap, and
+ *        cooperative cancellation (namespace sim::base)
  */
 #pragma once
 
@@ -9,12 +10,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <memory>
 #include <mutex>
 
 #ifdef OLED_SIM_HAS_TBB
 #include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 #endif
 
 namespace sim::base {
@@ -82,16 +83,17 @@ public:
   [[nodiscard]] static bool in_parallel_region() noexcept;
   [[nodiscard]] static int nesting_depth() noexcept;
 
-  // Exception-safe parallel_for with automatic nesting guard.
-  // Inner calls while already inside a parallel region execute sequentially.
+  // Exception-safe parallel_for with atomic config snapshot, TBB task_arena
+  // concurrency cap + work-stealing isolation, and nesting guard.
   template <typename fn_t>
   void parallel_for(std::size_t begin, std::size_t end, fn_t &&fn) const {
     if (end <= begin) {
       return;
     }
+    const auto snap         = load_snapshot();
     const std::size_t count = end - begin;
     if (count == 1 || in_parallel_region() ||
-        active_backend() == exec_backend::cpu_seq || max_threads() <= 1) {
+        snap.backend == exec_backend::cpu_seq || snap.max_threads <= 1) {
       for (std::size_t i = begin; i < end; ++i) {
         fn(i);
       }
@@ -113,9 +115,18 @@ public:
     };
 
 #ifdef OLED_SIM_HAS_TBB
-    if (active_backend() == exec_backend::cpu_tbb ||
-        active_backend() == exec_backend::cuda) {
-      tbb::parallel_for(begin, end, safe_body);
+    if (snap.backend == exec_backend::cpu_tbb ||
+        snap.backend == exec_backend::cuda) {
+      auto arena = acquire_tbb_arena(snap.max_threads);
+      if (arena) {
+        arena->execute([&] {
+          tbb::this_task_arena::isolate(
+              [&] { tbb::parallel_for(begin, end, safe_body); });
+        });
+      } else {
+        tbb::this_task_arena::isolate(
+            [&] { tbb::parallel_for(begin, end, safe_body); });
+      }
       if (first_exc) {
         std::rethrow_exception(first_exc);
       }
@@ -124,8 +135,8 @@ public:
 #endif
 
 #if defined(_OPENMP)
-    if (active_backend() == exec_backend::cpu_openmp) {
-      const int n_threads = static_cast<int>(max_threads());
+    if (snap.backend == exec_backend::cpu_openmp) {
+      const int n_threads = static_cast<int>(snap.max_threads);
 #pragma omp parallel for schedule(dynamic) num_threads(n_threads)
       for (std::size_t i = begin; i < end; ++i) {
         safe_body(i);
@@ -146,11 +157,29 @@ public:
   task_scheduler &operator=(const task_scheduler &) = delete;
 
 private:
-  task_scheduler();
-  ~task_scheduler() = default;
+  struct config_snapshot {
+    exec_backend backend    = exec_backend::cpu_seq;
+    std::size_t max_threads = 1U;
+  };
 
-  std::atomic<exec_backend> backend_;
-  std::atomic<std::size_t> max_threads_;
+  task_scheduler();
+  ~task_scheduler();
+
+  [[nodiscard]] config_snapshot load_snapshot() const noexcept;
+#ifdef OLED_SIM_HAS_TBB
+  [[nodiscard]] std::shared_ptr<tbb::task_arena>
+  acquire_tbb_arena(std::size_t threads) const;
+#endif
+
+  // Packed atomic config (upper 8 bits: exec_backend, lower 56 bits:
+  // max_threads) eliminating torn reads across concurrent
+  // configure/parallel_for.
+  std::atomic<std::uint64_t> packed_cfg_;
+#ifdef OLED_SIM_HAS_TBB
+  mutable std::mutex arena_mutex_;
+  mutable std::size_t arena_threads_ = 0U;
+  mutable std::shared_ptr<tbb::task_arena> arena_;
+#endif
 };
 
 } // namespace sim::base

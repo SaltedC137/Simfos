@@ -92,11 +92,12 @@ bool block_tridiagonal_solver::solve_banded_fallback(std::vector<vec3> &x) {
   }
   banded_fallback_.clear();
 
-  std::vector<double> rhs_flat(m, 0.0);
+  rhs_flat_.assign(m, 0.0);
+  sol_flat_.resize(m);
   for (std::size_t i = 0; i < size_; ++i) {
     for (int r = 0; r < 3; ++r) {
       const std::size_t gr = 3U * i + static_cast<std::size_t>(r);
-      rhs_flat[gr]         = eq_rhs_[i](r);
+      rhs_flat_[gr]        = eq_rhs_[i](r);
       for (int c = 0; c < 3; ++c) {
         const std::size_t gc = 3U * i + static_cast<std::size_t>(c);
         banded_fallback_.set(gr, gc, eq_diag_[i](r, c));
@@ -110,13 +111,12 @@ bool block_tridiagonal_solver::solve_banded_fallback(std::vector<vec3> &x) {
     }
   }
 
-  std::vector<double> sol_flat;
-  if (!banded_fallback_.factor_and_solve(rhs_flat, sol_flat)) {
+  if (!banded_fallback_.factor_and_solve(rhs_flat_, sol_flat_)) {
     return false;
   }
   for (std::size_t i = 0; i < size_; ++i) {
-    x[i] = vec3(sol_flat[3U * i + 0U], sol_flat[3U * i + 1U],
-                sol_flat[3U * i + 2U]);
+    x[i] = vec3(sol_flat_[3U * i + 0U], sol_flat_[3U * i + 1U],
+                sol_flat_[3U * i + 2U]);
     if (!x[i].allFinite()) {
       return false;
     }

@@ -109,6 +109,8 @@ private:
   std::vector<mat3> c_prime_;
   std::vector<vec3> d_prime_;
   banded_lu_solver banded_fallback_;
+  std::vector<double> rhs_flat_;
+  std::vector<double> sol_flat_;
 };
 
 } // namespace sim::linalg

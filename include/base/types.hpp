@@ -225,6 +225,17 @@ struct tmm_config {
   double u_max          = 3.0;
   int max_dipole_z_pts  = 7; // Multi-z dipole integration points inside EML
   bool use_gpu_if_avail = false;
+  std::atomic<bool> *cancel_flag = nullptr;
+  std::shared_ptr<std::atomic<bool>> cancel_flag_owner;
+
+  [[nodiscard]] bool is_cancelled() const noexcept {
+    if (cancel_flag != nullptr &&
+        cancel_flag->load(std::memory_order_acquire)) {
+      return true;
+    }
+    return cancel_flag_owner &&
+           cancel_flag_owner->load(std::memory_order_acquire);
+  }
 };
 
 struct tmm_result {
@@ -273,6 +284,17 @@ struct exciton_params {
       false; // Legacy alias for emitter_kind::phosphorescence
   bool anchor_rates_to_plqy =
       true; // Anchor free-space knr to EML material PLQY
+  std::atomic<bool> *cancel_flag = nullptr;
+  std::shared_ptr<std::atomic<bool>> cancel_flag_owner;
+
+  [[nodiscard]] bool is_cancelled() const noexcept {
+    if (cancel_flag != nullptr &&
+        cancel_flag->load(std::memory_order_acquire)) {
+      return true;
+    }
+    return cancel_flag_owner &&
+           cancel_flag_owner->load(std::memory_order_acquire);
+  }
 };
 
 struct exciton_point {

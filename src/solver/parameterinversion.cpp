@@ -269,14 +269,25 @@ inversion_result parameter_inverter::invert(
 
   auto is_cancelled = [&]() noexcept -> bool { return dd_cfg.is_cancelled(); };
 
+  tmm_config eval_tmm = tmm_cfg;
+  if (eval_tmm.cancel_flag == nullptr && dd_cfg.cancel_flag != nullptr) {
+    eval_tmm.cancel_flag = dd_cfg.cancel_flag;
+  }
+  if (!eval_tmm.cancel_flag_owner && dd_cfg.cancel_flag_owner) {
+    eval_tmm.cancel_flag_owner = dd_cfg.cancel_flag_owner;
+  }
+
   auto evaluate_logit = [&](const param_vec &u_cand) -> double {
+    if (is_cancelled()) {
+      return std::numeric_limits<double>::infinity();
+    }
     const param_vec p = from_logit(u_cand, lo, hi);
     device_stack st   = initial_stack;
     exciton_params ep = exc_params;
     apply_params(p, eml_idx, st, ep);
     total_evals.fetch_add(1, std::memory_order_relaxed);
     const simulation_result res =
-        sim_engine.run_full_simulation(st, dd_cfg, tmm_cfg, ep);
+        sim_engine.run_full_simulation(st, dd_cfg, eval_tmm, ep);
     return compute_loss(res, target, dd_cfg, p, x0, lo, hi,
                         inv_cfg.map_prior_reg);
   };
@@ -286,8 +297,25 @@ inversion_result parameter_inverter::invert(
   device_stack init_st   = initial_stack;
   exciton_params init_ep = exc_params;
   apply_params(x0, eml_idx, init_st, init_ep);
-  simulation_result init_sim =
-      sim_engine.run_full_simulation(init_st, dd_cfg, tmm_cfg, init_ep);
+  simulation_result init_sim{};
+  if (is_cancelled()) {
+    out.success             = false;
+    out.initial_loss        = std::numeric_limits<double>::infinity();
+    out.best_loss           = std::numeric_limits<double>::infinity();
+    out.evaluations         = 0;
+    out.fitted_mu_h_m2_vs   = std::pow(10.0, x0[0]);
+    out.fitted_mu_e_m2_vs   = std::pow(10.0, x0[1]);
+    out.fitted_langevin_eta = std::pow(10.0, x0[2]);
+    out.fitted_k_tta_m3_s   = std::pow(10.0, x0[3]);
+    out.fitted_plqy         = x0[4];
+    out.calibrated_stack    = std::move(init_st);
+    out.message             = "Parameter inversion cancelled";
+    const auto t_end        = std::chrono::steady_clock::now();
+    out.elapsed_ms =
+        std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    return out;
+  }
+  init_sim = sim_engine.run_full_simulation(init_st, dd_cfg, eval_tmm, init_ep);
   out.initial_loss = compute_loss(init_sim, target, dd_cfg, x0, x0, lo, hi,
                                   inv_cfg.map_prior_reg);
 

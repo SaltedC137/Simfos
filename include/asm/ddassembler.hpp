@@ -39,6 +39,12 @@ struct dd_system_workspace {
   mutable std::vector<double> jp_face_buf;
   std::vector<double> fd_step_buf;
 
+  // Reusable state-export scratch buffers avoiding per-voltage-step allocations.
+  mutable std::vector<linalg::vec3> export_res_buf;
+  mutable std::vector<double> export_jn_buf;
+  mutable std::vector<double> export_jp_buf;
+  mutable std::vector<double> export_recomb_buf;
+
   linalg::scalar_tridiagonal_solver eq_linear_solver;
   linalg::block_tridiagonal_solver coupled_linear_solver;
 };

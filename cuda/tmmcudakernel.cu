@@ -1,6 +1,6 @@
+#include <cmath>
+#include <cstddef>
 #include <cuda_runtime.h>
-#include <math.h>
-#include <stddef.h>
 
 #if defined(__clang__) && defined(__CUDA__)
 // Clang 21 IDE parsing shim for CUDA 13.2 (-nocudainc mode); invisible to nvcc.
@@ -45,9 +45,22 @@ __device__ __forceinline__ d_cplx c_mul(d_cplx a, d_cplx b) {
   return {a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re};
 }
 
+// Smith's scaled complex division preventing intermediate overflow/underflow
+// when |b| > 1e154 or |b| < 1e-154 (preserving strict IEEE-754 FP64 accuracy).
 __device__ __forceinline__ d_cplx c_div(d_cplx a, d_cplx b) {
-  const double den = b.re * b.re + b.im * b.im + 1.0e-300;
-  return {(a.re * b.re + a.im * b.im) / den, (a.im * b.re - a.re * b.im) / den};
+  const double abr = fabs(b.re);
+  const double abi = fabs(b.im);
+  if (abr == 0.0 && abi == 0.0) {
+    return {0.0, 0.0};
+  }
+  if (abr >= abi) {
+    const double r   = b.im / b.re;
+    const double den = b.re + b.im * r;
+    return {(a.re + a.im * r) / den, (a.im - a.re * r) / den};
+  }
+  const double r   = b.re / b.im;
+  const double den = b.im + b.re * r;
+  return {(a.re * r + a.im) / den, (a.im * r - a.re) / den};
 }
 
 __device__ __forceinline__ double c_norm(d_cplx a) {
@@ -304,8 +317,26 @@ __device__ double eval_cps_evan_dev(int num_layers, const double *thickness_nm,
   return acc_tot;
 }
 
+__device__ __forceinline__ double warp_reduce_sum(double val) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_down_sync(0xffffffffu, val, offset);
+  }
+  return val;
+}
+
+__global__ void fill_double_kernel(double *dst, size_t count, double value) {
+  const size_t idx =
+      static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+      static_cast<size_t>(threadIdx.x);
+  if (idx < count) {
+    dst[idx] = value;
+  }
+}
+
 // 2D GPU TMM Kernel: blockIdx.x = wavelength index, threadIdx.x = u quadrature
-// lane across all 4 regions with __shared__ block reduction (P1-8).
+// lane. Processes the 4 optical regions in 4 separate uniform loops to
+// eliminate intra-warp branch divergence, followed by warp-shuffle
+// __shfl_down_sync reduction.
 __global__ void tmm_2d_4region_kernel(
     int num_layers, const double *thickness_nm, const double *n_real,
     const double *k_imag, int emit_idx, int num_z_pts, const double *z_fracs,
@@ -352,67 +383,71 @@ __global__ void tmm_2d_4region_kernel(
   double loc_wg          = 0.0;
   double loc_spp         = 0.0;
 
-  const int total_u      = num_u_air + num_u_sub + num_u_wg + num_u_spp;
-  for (int idx = tid; idx < total_u; idx += blockDim.x) {
-    if (idx < num_u_air) {
-      if (theta_air > 1.0e-9) {
-        const double dth = theta_air / static_cast<double>(num_u_air);
-        const double th  = (static_cast<double>(idx) + 0.5) * dth;
-        const double u   = ne * sin(th);
-        double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
-        eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
-                          sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
-                          ks_p);
-        double t_eff_s = 0.0;
-        double t_eff_p = 0.0;
-        if (u < 1.0 - 1.0e-9) {
-          const double ca  = sqrt(fmax(0.0, 1.0 - u * u));
-          const double cs  = sqrt(fmax(0.0, 1.0 - (u / n_sub) * (u / n_sub)));
-          const double rs  = (n_sub * cs - ca) / (n_sub * cs + ca);
-          const double rp  = (cs - n_sub * ca) / (cs + n_sub * ca);
-          const double rgs = rs * rs;
-          const double rgp = rp * rp;
-          d_cplx r_ss{}, t_ss{}, r_sp{}, t_sp{};
-          half_stack_rt_dev(num_layers, sh_th, sh_nr, sh_ki, 0, +1, k0, u,
-                            false, r_ss, t_ss);
-          half_stack_rt_dev(num_layers, sh_th, sh_nr, sh_ki, 0, +1, k0, u, true,
-                            r_sp, t_sp);
-          const double rss = fmin(0.999999, fmax(0.0, c_norm(r_ss)));
-          const double rsp = fmin(0.999999, fmax(0.0, c_norm(r_sp)));
-          t_eff_s          = (1.0 - rgs) / fmax(1.0 - rgs * rss, 1.0e-9);
-          t_eff_p          = (1.0 - rgp) / fmax(1.0 - rgp * rsp, 1.0e-9);
-        }
-        loc_tot1 += kt * dth;
-        loc_air += fmin(kt, ks_s * t_eff_s + ks_p * t_eff_p) * dth;
+  // Region 1: Air outcoupling cone (warp-uniform).
+  if (theta_air > 1.0e-9) {
+    const double dth = theta_air / static_cast<double>(num_u_air);
+    for (int k = tid; k < num_u_air; k += blockDim.x) {
+      const double th = (static_cast<double>(k) + 0.5) * dth;
+      const double u  = ne * sin(th);
+      double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
+      eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
+                        sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
+                        ks_p);
+      double t_eff_s = 0.0;
+      double t_eff_p = 0.0;
+      if (u < 1.0 - 1.0e-9) {
+        const double ca  = sqrt(fmax(0.0, 1.0 - u * u));
+        const double cs  = sqrt(fmax(0.0, 1.0 - (u / n_sub) * (u / n_sub)));
+        const double rs  = (n_sub * cs - ca) / (n_sub * cs + ca);
+        const double rp  = (cs - n_sub * ca) / (cs + n_sub * ca);
+        const double rgs = rs * rs;
+        const double rgp = rp * rp;
+        d_cplx r_ss{}, t_ss{}, r_sp{}, t_sp{};
+        half_stack_rt_dev(num_layers, sh_th, sh_nr, sh_ki, 0, +1, k0, u, false,
+                          r_ss, t_ss);
+        half_stack_rt_dev(num_layers, sh_th, sh_nr, sh_ki, 0, +1, k0, u, true,
+                          r_sp, t_sp);
+        const double rss = fmin(0.999999, fmax(0.0, c_norm(r_ss)));
+        const double rsp = fmin(0.999999, fmax(0.0, c_norm(r_sp)));
+        t_eff_s          = (1.0 - rgs) / fmax(1.0 - rgs * rss, 1.0e-9);
+        t_eff_p          = (1.0 - rgp) / fmax(1.0 - rgp * rsp, 1.0e-9);
       }
-    } else if (idx < num_u_air + num_u_sub) {
-      if (theta_sub > theta_air + 1.0e-9) {
-        const int k = idx - num_u_air;
-        const double dth =
-            (theta_sub - theta_air) / static_cast<double>(num_u_sub);
-        const double th = theta_air + (static_cast<double>(k) + 0.5) * dth;
-        double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
-        eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
-                          sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
-                          ks_p);
-        loc_tot2 += kt * dth;
-        loc_sub += fmin(kt, ks_s + ks_p) * dth;
-      }
-    } else if (idx < num_u_air + num_u_sub + num_u_wg) {
-      if (theta_end > theta_sub + 1.0e-9) {
-        const int k = idx - num_u_air - num_u_sub;
-        const double dth =
-            (theta_end - theta_sub) / static_cast<double>(num_u_wg);
-        const double th = theta_sub + (static_cast<double>(k) + 0.5) * dth;
-        double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
-        eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
-                          sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
-                          ks_p);
-        loc_wg += kt * dth;
-      }
-    } else {
-      const int k     = idx - num_u_air - num_u_sub - num_u_wg;
-      const double ds = s_end / static_cast<double>(num_u_spp);
+      loc_tot1 += kt * dth;
+      loc_air += fmin(kt, ks_s * t_eff_s + ks_p * t_eff_p) * dth;
+    }
+  }
+
+  // Region 2: Substrate trapped mode (warp-uniform).
+  if (theta_sub > theta_air + 1.0e-9) {
+    const double dth = (theta_sub - theta_air) / static_cast<double>(num_u_sub);
+    for (int k = tid; k < num_u_sub; k += blockDim.x) {
+      const double th = theta_air + (static_cast<double>(k) + 0.5) * dth;
+      double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
+      eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
+                        sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
+                        ks_p);
+      loc_tot2 += kt * dth;
+      loc_sub += fmin(kt, ks_s + ks_p) * dth;
+    }
+  }
+
+  // Region 3: Organic waveguide mode (warp-uniform).
+  if (theta_end > theta_sub + 1.0e-9) {
+    const double dth = (theta_end - theta_sub) / static_cast<double>(num_u_wg);
+    for (int k = tid; k < num_u_wg; k += blockDim.x) {
+      const double th = theta_sub + (static_cast<double>(k) + 0.5) * dth;
+      double kt = 0.0, ks_s = 0.0, ks_p = 0.0;
+      eval_cps_prop_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx, num_z_pts,
+                        sh_zf, sh_zw, horiz_ratio, k0, th, n_sub, kt, ks_s,
+                        ks_p);
+      loc_wg += kt * dth;
+    }
+  }
+
+  // Region 4: Evanescent SPP + near-field quenching (warp-uniform).
+  {
+    const double ds = s_end / static_cast<double>(num_u_spp);
+    for (int k = tid; k < num_u_spp; k += blockDim.x) {
       const double sv = (static_cast<double>(k) + 0.5) * ds;
       loc_spp +=
           eval_cps_evan_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx,
@@ -421,59 +456,83 @@ __global__ void tmm_2d_4region_kernel(
     }
   }
 
-  __shared__ double red_tot1[k_tmm_block_size];
-  __shared__ double red_air[k_tmm_block_size];
-  __shared__ double red_tot2[k_tmm_block_size];
-  __shared__ double red_sub[k_tmm_block_size];
-  __shared__ double red_wg[k_tmm_block_size];
-  __shared__ double red_spp[k_tmm_block_size];
+  // Two-stage warp-shuffle reduction (k_tmm_block_size = 128 => 4 warps).
+  constexpr int k_num_warps = k_tmm_block_size / 32;
+  __shared__ double w_tot1[k_num_warps];
+  __shared__ double w_air[k_num_warps];
+  __shared__ double w_tot2[k_num_warps];
+  __shared__ double w_sub[k_num_warps];
+  __shared__ double w_wg[k_num_warps];
+  __shared__ double w_spp[k_num_warps];
 
-  red_tot1[tid] = loc_tot1;
-  red_air[tid]  = loc_air;
-  red_tot2[tid] = loc_tot2;
-  red_sub[tid]  = loc_sub;
-  red_wg[tid]   = loc_wg;
-  red_spp[tid]  = loc_spp;
+  loc_tot1       = warp_reduce_sum(loc_tot1);
+  loc_air        = warp_reduce_sum(loc_air);
+  loc_tot2       = warp_reduce_sum(loc_tot2);
+  loc_sub        = warp_reduce_sum(loc_sub);
+  loc_wg         = warp_reduce_sum(loc_wg);
+  loc_spp        = warp_reduce_sum(loc_spp);
+
+  const int lane = tid & 31;
+  const int wid  = tid >> 5;
+  if (lane == 0) {
+    w_tot1[wid] = loc_tot1;
+    w_air[wid]  = loc_air;
+    w_tot2[wid] = loc_tot2;
+    w_sub[wid]  = loc_sub;
+    w_wg[wid]   = loc_wg;
+    w_spp[wid]  = loc_spp;
+  }
   __syncthreads();
 
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      red_tot1[tid] += red_tot1[tid + stride];
-      red_air[tid] += red_air[tid + stride];
-      red_tot2[tid] += red_tot2[tid + stride];
-      red_sub[tid] += red_sub[tid + stride];
-      red_wg[tid] += red_wg[tid + stride];
-      red_spp[tid] += red_spp[tid + stride];
-    }
-    __syncthreads();
-  }
+  if (wid == 0) {
+    double pt1 = (lane < k_num_warps) ? w_tot1[lane] : 0.0;
+    double pa  = (lane < k_num_warps) ? w_air[lane] : 0.0;
+    double pt2 = (lane < k_num_warps) ? w_tot2[lane] : 0.0;
+    double ps  = (lane < k_num_warps) ? w_sub[lane] : 0.0;
+    double pw  = (lane < k_num_warps) ? w_wg[lane] : 0.0;
+    double psp = (lane < k_num_warps) ? w_spp[lane] : 0.0;
 
-  if (tid == 0) {
-    const double pt1     = red_tot1[0];
-    const double pa      = red_air[0];
-    const double pt2     = red_tot2[0];
-    const double ps      = red_sub[0];
-    const double pw      = red_wg[0];
-    const double psp     = red_spp[0];
-    const double pab     = fmax(0.0, (pt1 - pa) + (pt2 - ps));
-    out_purcell[lam_idx] = fmax(pt1 + pt2 + pw + psp, 1.0e-9);
-    out_air[lam_idx]     = pa;
-    out_sub[lam_idx]     = ps;
-    out_wg[lam_idx]      = pw;
-    out_spp[lam_idx]     = psp;
-    out_abs[lam_idx]     = pab;
+    pt1        = warp_reduce_sum(pt1);
+    pa         = warp_reduce_sum(pa);
+    pt2        = warp_reduce_sum(pt2);
+    ps         = warp_reduce_sum(ps);
+    pw         = warp_reduce_sum(pw);
+    psp        = warp_reduce_sum(psp);
+
+    if (lane == 0) {
+      const double pab     = fmax(0.0, (pt1 - pa) + (pt2 - ps));
+      out_purcell[lam_idx] = fmax(pt1 + pt2 + pw + psp, 1.0e-9);
+      out_air[lam_idx]     = pa;
+      out_sub[lam_idx]     = ps;
+      out_wg[lam_idx]      = pw;
+      out_spp[lam_idx]     = psp;
+      out_abs[lam_idx]     = pab;
+    }
   }
 }
 
-// 3x3 linear solve with row partial pivoting (fixes P1-8 unpivoted adjugate).
+// 3x3 linear solve with row partial pivoting and scale-invariant relative pivot
+// threshold (fixes P1-8 unpivoted adjugate and hardcoded 1e-28 cutoff).
 __device__ bool solve_3x3_pivoted(const double a_in[9], const double rhs_m[9],
                                   const double rhs_v[3], bool has_upper,
                                   double out_m[9], double out_v[3]) {
   double lu[9];
+  double a_max = 0.0;
   for (int k = 0; k < 9; ++k) {
-    lu[k] = a_in[k];
+    lu[k]           = a_in[k];
+    const double av = fabs(lu[k]);
+    if (!isfinite(av)) {
+      return false;
+    }
+    if (av > a_max) {
+      a_max = av;
+    }
   }
-  int piv[3] = {0, 1, 2};
+  if (a_max == 0.0) {
+    return false;
+  }
+  const double piv_tol = fmax(1.0e-300, 1.0e-14 * a_max);
+  int piv[3]           = {0, 1, 2};
 
   for (int col = 0; col < 3; ++col) {
     int best       = col;
@@ -485,7 +544,7 @@ __device__ bool solve_3x3_pivoted(const double a_in[9], const double rhs_m[9],
         best    = r;
       }
     }
-    if (!isfinite(best_ab) || best_ab < 1.0e-28) {
+    if (!isfinite(best_ab) || best_ab < piv_tol) {
       return false;
     }
     if (best != col) {
@@ -752,6 +811,34 @@ int oled_sim_cuda_free_host(void *ptr) {
   return (err == cudaSuccess || err == cudaErrorCudartUnloading) ? 0 : -1;
 }
 
+int oled_sim_cuda_malloc_managed(void **ptr, size_t bytes) {
+  return (cudaMallocManaged(ptr, bytes, cudaMemAttachGlobal) == cudaSuccess)
+             ? 0
+             : -1;
+}
+
+int oled_sim_cuda_fill_double(double *dst, size_t count, double value,
+                              void *stream) {
+  if (count == 0) {
+    return 0;
+  }
+  if (dst == nullptr) {
+    return -1;
+  }
+  auto st = static_cast<cudaStream_t>(stream);
+  if (value == 0.0) {
+    return (cudaMemsetAsync(dst, 0, count * sizeof(double), st) == cudaSuccess)
+               ? 0
+               : -1;
+  }
+  constexpr int k_threads = 256;
+  const int blocks =
+      static_cast<int>((count + static_cast<size_t>(k_threads) - 1U) /
+                       static_cast<size_t>(k_threads));
+  fill_double_kernel<<<blocks, k_threads, 0, st>>>(dst, count, value);
+  return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
+}
+
 int oled_sim_cuda_memcpy_h2d(void *dst, const void *src, size_t bytes,
                              void *stream) {
   if (stream != nullptr) {
@@ -849,14 +936,28 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
   const size_t nl       = static_cast<size_t>(num_layers);
   const size_t nz       = static_cast<size_t>(num_z_pts);
   const size_t nw       = static_cast<size_t>(num_lambda);
-  const size_t tot      = (3U * nl + 2U * nz + 7U * nw) * sizeof(double);
+  const size_t in_cnt   = 3U * nl + 2U * nz + nw;
+  const size_t out_cnt  = 6U * nw;
+  const size_t in_b     = in_cnt * sizeof(double);
+  const size_t out_b    = out_cnt * sizeof(double);
+  const size_t tot      = (in_cnt + out_cnt) * sizeof(double);
 
   size_t alloc_bytes    = 0;
   double *d_arena       = nullptr;
+  size_t pinned_alloc_bytes = 0;
+  double *h_staging         = nullptr;
   try {
     d_arena =
         static_cast<double *>(mm.acquire_device_scratch(tot, alloc_bytes));
+    h_staging = static_cast<double *>(
+        mm.acquire_pinned_scratch(tot, pinned_alloc_bytes));
   } catch (...) {
+    if (d_arena != nullptr) {
+      mm.release_device_scratch(d_arena, alloc_bytes);
+    }
+    if (h_staging != nullptr) {
+      mm.release_pinned_scratch(h_staging, pinned_alloc_bytes);
+    }
     if (own_stream && pooled_stream != nullptr) {
       mm.release_stream(pooled_stream);
     }
@@ -865,7 +966,7 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
   bool stream_synced = false;
   auto cleanup       = [&]() {
     bool safe_to_pool = stream_synced;
-    if (!stream_synced && d_arena != nullptr) {
+    if (!stream_synced && (d_arena != nullptr || h_staging != nullptr)) {
       const cudaError_t sync_err = (stream != nullptr)
                                              ? cudaStreamSynchronize(stream)
                                              : cudaDeviceSynchronize();
@@ -878,6 +979,14 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
         mm.deallocate_device(d_arena, alloc_bytes);
       }
       d_arena = nullptr;
+    }
+    if (h_staging != nullptr) {
+      if (safe_to_pool) {
+        mm.release_pinned_scratch(h_staging, pinned_alloc_bytes);
+      } else {
+        mm.deallocate_host(h_staging, pinned_alloc_bytes, true);
+      }
+      h_staging = nullptr;
     }
     if (own_stream && pooled_stream != nullptr) {
       if (safe_to_pool) {
@@ -895,7 +1004,8 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
   double *d_zf    = d_ki + nl;
   double *d_zw    = d_zf + nz;
   double *d_lam   = d_zw + nz;
-  double *d_pur   = d_lam + nw;
+  double *d_out   = d_arena + in_cnt;
+  double *d_pur   = d_out;
   double *d_air   = d_pur + nw;
   double *d_sub   = d_air + nw;
   double *d_wg    = d_sub + nw;
@@ -906,20 +1016,18 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
   const size_t zb = nz * sizeof(double);
   const size_t wb = nw * sizeof(double);
 
+  // Coalesce all 6 inputs into 1 contiguous pinned host buffer -> 1 H2D DMA.
+  double *h_in  = h_staging;
+  double *h_out = h_staging + in_cnt;
+  memcpy(h_in, thickness_nm, lb);
+  memcpy(h_in + nl, n_real, lb);
+  memcpy(h_in + 2U * nl, k_imag, lb);
+  memcpy(h_in + 3U * nl, z_fracs, zb);
+  memcpy(h_in + 3U * nl + nz, z_weights, zb);
+  memcpy(h_in + 3U * nl + 2U * nz, lambda_nm, wb);
+
   SIM_CUDA_CHECK(
-      cudaMemcpyAsync(d_th, thickness_nm, lb, cudaMemcpyHostToDevice, stream),
-      -2);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(d_nr, n_real, lb, cudaMemcpyHostToDevice, stream), -2);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(d_ki, k_imag, lb, cudaMemcpyHostToDevice, stream), -2);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(d_zf, z_fracs, zb, cudaMemcpyHostToDevice, stream), -2);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(d_zw, z_weights, zb, cudaMemcpyHostToDevice, stream), -2);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(d_lam, lambda_nm, wb, cudaMemcpyHostToDevice, stream),
-      -2);
+      cudaMemcpyAsync(d_arena, h_in, in_b, cudaMemcpyHostToDevice, stream), -2);
 
   tmm_2d_4region_kernel<<<num_lambda, k_tmm_block_size, 0, stream>>>(
       num_layers, d_th, d_nr, d_ki, emit_layer_idx, num_z_pts, d_zf, d_zw,
@@ -927,23 +1035,18 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
       num_u_wg, num_u_spp, d_pur, d_air, d_sub, d_wg, d_spp, d_abs);
 
   SIM_CUDA_CHECK(cudaGetLastError(), -3);
+
+  // Coalesce all 6 outputs into 1 contiguous pinned D2H DMA.
   SIM_CUDA_CHECK(
-      cudaMemcpyAsync(out_purcell, d_pur, wb, cudaMemcpyDeviceToHost, stream),
-      -3);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(out_air, d_air, wb, cudaMemcpyDeviceToHost, stream), -3);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(out_sub, d_sub, wb, cudaMemcpyDeviceToHost, stream), -3);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(out_wg, d_wg, wb, cudaMemcpyDeviceToHost, stream), -3);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(out_spp, d_spp, wb, cudaMemcpyDeviceToHost, stream), -3);
-  SIM_CUDA_CHECK(
-      cudaMemcpyAsync(out_abs, d_abs, wb, cudaMemcpyDeviceToHost, stream), -3);
+      cudaMemcpyAsync(h_out, d_out, out_b, cudaMemcpyDeviceToHost, stream), -3);
   if (cudaStreamSynchronize(stream) != cudaSuccess) {
     if (d_arena != nullptr) {
       mm.deallocate_device(d_arena, alloc_bytes);
       d_arena = nullptr;
+    }
+    if (h_staging != nullptr) {
+      mm.deallocate_host(h_staging, pinned_alloc_bytes, true);
+      h_staging = nullptr;
     }
     if (own_stream && pooled_stream != nullptr) {
       oled_sim_cuda_stream_destroy(pooled_stream);
@@ -952,6 +1055,13 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
     return -3;
   }
   stream_synced = true;
+
+  memcpy(out_purcell, h_out, wb);
+  memcpy(out_air, h_out + nw, wb);
+  memcpy(out_sub, h_out + 2U * nw, wb);
+  memcpy(out_wg, h_out + 3U * nw, wb);
+  memcpy(out_spp, h_out + 4U * nw, wb);
+  memcpy(out_abs, h_out + 5U * nw, wb);
 
   cleanup();
   return 0;

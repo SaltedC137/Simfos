@@ -8,14 +8,31 @@
 namespace sim::linalg {
 
 vector::vector(std::size_t n, base::memory_type mt) : mem_(n, mt), size_(n) {
-  if (n > 0 && mt != base::memory_type::device) {
+  if (n == 0U) {
+    return;
+  }
+  auto &mm = base::memory_manager::instance();
+  if (mt == base::memory_type::device && mm.has_device_backend()) {
+    double *dev_ptr = mem_.device_write();
+    mm.fill_device_double(dev_ptr, n, 0.0);
+    mem_.mark_async_pending();
+  } else {
     std::fill_n(mem_.host_write(), n, 0.0);
   }
 }
 
 vector::vector(std::size_t n, double init_val, base::memory_type mt)
     : mem_(n, mt), size_(n) {
-  if (n > 0) {
+  if (n == 0U) {
+    return;
+  }
+  auto &mm = base::memory_manager::instance();
+  if (mt == base::memory_type::device && mm.has_device_backend()) {
+    // Preserve device-residency semantics without migrating back to host.
+    double *dev_ptr = mem_.device_write();
+    mm.fill_device_double(dev_ptr, n, init_val);
+    mem_.mark_async_pending();
+  } else {
     std::fill_n(mem_.host_write(), n, init_val);
   }
 }
@@ -47,7 +64,15 @@ void vector::resize(std::size_t n, base::memory_type mt) {
   }
   mem_.allocate(n, mt);
   size_ = n;
-  if (n > 0 && mt != base::memory_type::device) {
+  if (n == 0U) {
+    return;
+  }
+  auto &mm = base::memory_manager::instance();
+  if (mt == base::memory_type::device && mm.has_device_backend()) {
+    double *dev_ptr = mem_.device_write();
+    mm.fill_device_double(dev_ptr, n, 0.0);
+    mem_.mark_async_pending();
+  } else {
     std::fill_n(mem_.host_write(), n, 0.0);
   }
 }
@@ -59,6 +84,14 @@ void vector::wrap_host(double *external_ptr, std::size_t n) noexcept {
 
 void vector::fill(double value) {
   if (size_ == 0) {
+    return;
+  }
+  auto &mm = base::memory_manager::instance();
+  if (mem_.is_device_valid() && !mem_.is_host_valid() &&
+      mm.has_device_backend()) {
+    double *dev_ptr = mem_.device_write();
+    mm.fill_device_double(dev_ptr, size_, value);
+    mem_.mark_async_pending();
     return;
   }
   std::fill_n(mem_.host_write(), size_, value);
@@ -119,12 +152,29 @@ double vector::dot(const vector &other) const {
 }
 
 double vector::norm_l2() const {
+  // Single-pass scaled Euclidean norm (LAPACK DLASSQ style) immune to
+  // intermediate square overflow/underflow around 1e+-154.
   const double *a = host_read();
-  double sum_sq   = 0.0;
+  double scale    = 0.0;
+  double ssq      = 1.0;
   for (std::size_t i = 0; i < size_; ++i) {
-    sum_sq += a[i] * a[i];
+    const double av = std::abs(a[i]);
+    if (std::isnan(av) || std::isinf(av)) {
+      return av;
+    }
+    if (av == 0.0) {
+      continue;
+    }
+    if (scale < av) {
+      const double r = scale / av;
+      ssq            = 1.0 + ssq * (r * r);
+      scale          = av;
+    } else {
+      const double r = av / scale;
+      ssq += r * r;
+    }
   }
-  return std::sqrt(sum_sq);
+  return scale * std::sqrt(ssq);
 }
 
 double vector::norm_linf() const {

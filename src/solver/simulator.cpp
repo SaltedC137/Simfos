@@ -89,8 +89,21 @@ simulation_result oled_simulator::run_full_simulation(
     }
   }
 
+  tmm_config eff_tmm = tmm_cfg;
+  if (eff_tmm.cancel_flag == nullptr && dd_cfg.cancel_flag != nullptr) {
+    eff_tmm.cancel_flag = dd_cfg.cancel_flag;
+  }
+  if (!eff_tmm.cancel_flag_owner && dd_cfg.cancel_flag_owner) {
+    eff_tmm.cancel_flag_owner = dd_cfg.cancel_flag_owner;
+  }
+  if (dd_cfg.is_cancelled() || eff_tmm.is_cancelled()) {
+    res.success = false;
+    res.warnings.emplace_back("Simulation cancelled");
+    return res;
+  }
+
   optical_tmm_solver tmm_solver;
-  res.optical = tmm_solver.solve(stack, tmm_cfg, fs.z_nm, recomb_cell_weights);
+  res.optical = tmm_solver.solve(stack, eff_tmm, fs.z_nm, recomb_cell_weights);
   if (!res.optical.success) {
     res.success = false;
     res.warnings.push_back("Optical TMM failed: " + res.optical.message);
@@ -99,6 +112,17 @@ simulation_result oled_simulator::run_full_simulation(
 
   exciton_params ep = exc_params;
   ep.temperature_k  = stack.temperature_k;
+  if (ep.cancel_flag == nullptr && dd_cfg.cancel_flag != nullptr) {
+    ep.cancel_flag = dd_cfg.cancel_flag;
+  }
+  if (!ep.cancel_flag_owner && dd_cfg.cancel_flag_owner) {
+    ep.cancel_flag_owner = dd_cfg.cancel_flag_owner;
+  }
+  if (ep.is_cancelled()) {
+    res.success = false;
+    res.warnings.emplace_back("Simulation cancelled");
+    return res;
+  }
   bool found_eml    = false;
   for (const auto &l : stack.layers) {
     if (l.is_emitting) {
@@ -194,6 +218,15 @@ std::vector<simulation_result> oled_simulator::run_batch_simulation(
   std::vector<simulation_result> results(stacks.size());
   auto &sched = base::task_scheduler::instance();
   sched.parallel_for(0, stacks.size(), [&](std::size_t i) {
+    if (dd_cfg.is_cancelled() || tmm_cfg.is_cancelled() ||
+        exc_params.is_cancelled()) {
+      results[i].success           = false;
+      results[i].device_name       = stacks[i].name;
+      results[i].electrical.status = solver_status::cancelled;
+      results[i].electrical.message = "Simulation cancelled";
+      results[i].warnings.emplace_back("Simulation cancelled");
+      return;
+    }
     try {
       results[i] = run_full_simulation(stacks[i], dd_cfg, tmm_cfg, exc_params);
     } catch (const std::exception &exc) {

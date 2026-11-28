@@ -113,7 +113,7 @@ TEST_CASE("Block-Thomas 3x3 solver matches dense LU, is non-destructive, and "
   REQUIRE((sol_fb[1] - sim::linalg::vec3(1.0, 2.0, 3.0)).norm() < 1e-12);
 }
 
-TEST_CASE("MFEM/libCEED vector, qfunction_operator, CG, and GMRES solvers",
+TEST_CASE("Vector, qfunction_operator, CG, and GMRES solvers",
           "[linalg][krylov]") {
   // 1. Vector BLAS-1 operations.
   sim::linalg::vector a(5U, 2.0);
@@ -183,4 +183,114 @@ TEST_CASE("MFEM/libCEED vector, qfunction_operator, CG, and GMRES solvers",
   sim::linalg::vector err(m);
   err.assign_axpby(1.0, x_gmres, -1.0, x_true);
   REQUIRE(err.norm_l2() < 1e-9);
+}
+
+TEST_CASE("Scaled vector::norm_l2, relative-pivot banded_lu_solver, and "
+          "DGKS restarted GMRES on ill-conditioned operator",
+          "[linalg][precision]") {
+  // 1. vector::norm_l2 must neither overflow at 1e200 nor underflow at 1e-200.
+  {
+    sim::linalg::vector big(4U, 1.0e200);
+    REQUIRE(std::isfinite(big.norm_l2()));
+    REQUIRE(big.norm_l2() == Approx(2.0e200).epsilon(1e-12));
+
+    sim::linalg::vector tiny(4U, 1.0e-200);
+    REQUIRE(tiny.norm_l2() == Approx(2.0e-200).epsilon(1e-12));
+  }
+
+  // 2. banded_lu_solver relative pivot threshold handles 1e-40 scaled matrix.
+  {
+    const std::size_t n = 12U;
+    const double sc     = 1.0e-40;
+    sim::linalg::banded_lu_solver lu(n, 1U, 1U);
+    std::vector<double> rhs(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+      lu.set(i, i, 4.0 * sc);
+      if (i > 0U) {
+        lu.set(i, i - 1U, -1.0 * sc);
+      }
+      if (i + 1U < n) {
+        lu.set(i, i + 1U, -1.0 * sc);
+      }
+      double sum = 4.0 * static_cast<double>(i + 1U);
+      if (i > 0U) {
+        sum -= static_cast<double>(i);
+      }
+      if (i + 1U < n) {
+        sum -= static_cast<double>(i + 2U);
+      }
+      rhs[i] = sum * sc;
+    }
+    std::vector<double> x;
+    REQUIRE(lu.factor_and_solve(rhs, x));
+    for (std::size_t i = 0; i < n; ++i) {
+      REQUIRE(x[i] == Approx(static_cast<double>(i + 1U)).epsilon(1e-11));
+    }
+  }
+
+  // 3. Restarted GMRES with DGKS re-orthogonalization converges accurately on
+  // an ill-conditioned non-symmetric operator requiring multiple restarts.
+  {
+    class stiff_nonsym_op final : public sim::linalg::linear_operator {
+    public:
+      explicit stiff_nonsym_op(std::size_t n) : linear_operator(n) {}
+      void mult(const sim::linalg::vector &x,
+                sim::linalg::vector &y) const override {
+        y.resize(height_);
+        const double *px = x.host_read();
+        double *py       = y.host_write();
+        for (std::size_t i = 0; i < height_; ++i) {
+          const double d = 1.0 + 50.0 * static_cast<double>(i);
+          double v       = d * px[i];
+          if (i > 0U) {
+            v -= 0.4 * px[i - 1U];
+          }
+          if (i + 1U < height_) {
+            v += 0.25 * px[i + 1U];
+          }
+          py[i] = v;
+        }
+      }
+    };
+
+    const std::size_t n = 40U;
+    stiff_nonsym_op op(n);
+    sim::linalg::vector x_true(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      x_true[i] = std::cos(0.3 * static_cast<double>(i + 1U));
+    }
+    sim::linalg::vector rhs(n);
+    op.mult(x_true, rhs);
+
+    sim::linalg::vector x(n, 0.0);
+    sim::linalg::gmres_solver gmres;
+    gmres.restart   = 16;
+    gmres.max_iters = 400;
+    gmres.rel_tol   = 1.0e-12;
+
+    // 3a. Multi-restart unpreconditioned GMRES(16) with DGKS re-orthogonalization
+    // on a stiff non-symmetric operator (kappa ~ 2000, requires multiple restarts).
+    const auto res = gmres.solve(op, rhs, x);
+    REQUIRE(res.converged);
+    REQUIRE(res.iterations > gmres.restart);
+
+    sim::linalg::vector diff(n);
+    diff.assign_axpby(1.0, x, -1.0, x_true);
+    REQUIRE(diff.norm_l2() < 1.0e-8);
+
+    // 3b. Right-preconditioned GMRES(8) with Jacobi diagonal_operator converges
+    // in a single tiny restart cycle.
+    sim::linalg::vector inv_d(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      inv_d[i] = 1.0 / (1.0 + 50.0 * static_cast<double>(i));
+    }
+    sim::linalg::diagonal_operator jacobi(inv_d);
+    sim::linalg::vector x_pre(n, 0.0);
+    gmres.restart      = 8;
+    gmres.max_iters    = 64;
+    const auto res_pre = gmres.solve(op, rhs, x_pre, &jacobi);
+    REQUIRE(res_pre.converged);
+    diff.assign_axpby(1.0, x_pre, -1.0, x_true);
+    REQUIRE(diff.norm_l2() < 1.0e-10);
+  }
 }

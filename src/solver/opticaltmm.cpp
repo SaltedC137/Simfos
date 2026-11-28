@@ -1,11 +1,11 @@
 #include "solver/opticaltmm.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <complex>
 #include <numbers>
-#include <utility>
 #include <vector>
 
 #include "base/constants.hpp"
@@ -397,6 +397,12 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
   const auto t_start = std::chrono::steady_clock::now();
   tmm_result res{};
 
+  if (cfg.is_cancelled()) {
+    res.success = false;
+    res.message = "Simulation cancelled";
+    return res;
+  }
+
   if (stack.layers.empty() || cfg.num_wavelengths < 2 || cfg.num_u_air <= 0 ||
       cfg.num_u_substrate <= 0 || cfg.num_u_waveguide <= 0 ||
       cfg.num_u_spp <= 0 || cfg.lambda_max_nm <= cfg.lambda_min_nm) {
@@ -531,7 +537,12 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
           : 0.0;
   const double u_max = std::max({cfg.u_max, n_e + 1.0, u_nearfield});
 
-  bool used_gpu      = false;
+  bool used_gpu = false;
+  if (cfg.is_cancelled()) {
+    res.success = false;
+    res.message = "Simulation cancelled";
+    return res;
+  }
   if (cfg.use_gpu_if_avail && oled_sim_cuda_tmm_available() != 0) {
     std::vector<double> th_arr(opt_layers.size());
     std::vector<double> nr_arr(opt_layers.size());
@@ -584,9 +595,14 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
     const double theta_end = 0.5 * constants::pi;
     const double s_end     = std::acosh(std::max(u_max / n_e, 1.0001));
 
-    auto &sched            = base::task_scheduler::instance();
+    auto &sched = base::task_scheduler::instance();
+    std::atomic<bool> cancelled_hit{false};
     sched.parallel_for(
         0, static_cast<std::size_t>(n_lam), [&](std::size_t idx) {
+          if (cfg.is_cancelled()) {
+            cancelled_hit.store(true, std::memory_order_relaxed);
+            return;
+          }
           const double lam = res.wavelengths_nm[idx];
 
           double p_tot_r1  = 0.0;
@@ -686,6 +702,11 @@ optical_tmm_solver::solve(const device_stack &stack, const tmm_config &cfg,
           spp_power_arr[idx]      = p_spp;
           abs_power_arr[idx]      = p_abs;
         });
+    if (cancelled_hit.load(std::memory_order_relaxed) || cfg.is_cancelled()) {
+      res.success = false;
+      res.message = "Simulation cancelled";
+      return res;
+    }
   }
 
   for (double fv : res.purcell_factor) {

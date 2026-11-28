@@ -1,6 +1,6 @@
 /**
  * @file vector.hpp
- * @brief MFEM-style dual host/device algebra vector backed by base::memory
+ * @brief dual host/device algebra vector backed by base::memory
  *        (namespace sim::linalg)
  */
 #pragma once
@@ -33,7 +33,7 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
 
-  // MFEM host/device state-machine accessors.
+
   [[nodiscard]] const double *host_read() const { return mem_.host_read(); }
   [[nodiscard]] double *host_write() { return mem_.host_write(); }
   [[nodiscard]] double *host_read_write() { return mem_.host_read_write(); }

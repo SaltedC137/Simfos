@@ -10,6 +10,17 @@ namespace {
 
 thread_local int g_nesting_depth = 0;
 
+constexpr std::uint64_t k_thread_mask = (1ULL << 56U) - 1ULL;
+
+std::uint64_t pack_config(exec_backend backend,
+                          std::size_t max_threads) noexcept {
+  const std::uint64_t b = static_cast<std::uint64_t>(backend) & 0xFFULL;
+  const std::uint64_t t =
+      static_cast<std::uint64_t>(std::max<std::size_t>(1U, max_threads)) &
+      k_thread_mask;
+  return (b << 56U) | t;
+}
+
 exec_backend detect_default_backend() noexcept {
 #ifdef OLED_SIM_HAS_TBB
   return exec_backend::cpu_tbb;
@@ -18,6 +29,10 @@ exec_backend detect_default_backend() noexcept {
 #else
   return exec_backend::cpu_seq;
 #endif
+}
+
+std::size_t default_thread_count() noexcept {
+  return std::max<std::size_t>(1U, std::thread::hardware_concurrency());
 }
 
 } // namespace
@@ -36,9 +51,10 @@ task_scheduler &task_scheduler::instance() noexcept {
 }
 
 task_scheduler::task_scheduler()
-    : backend_(detect_default_backend()),
-      max_threads_(
-          std::max<std::size_t>(1U, std::thread::hardware_concurrency())) {}
+    : packed_cfg_(pack_config(detect_default_backend(),
+                              default_thread_count())) {}
+
+task_scheduler::~task_scheduler() = default;
 
 void task_scheduler::configure(exec_backend preferred_backend,
                                std::size_t max_threads) noexcept {
@@ -57,22 +73,27 @@ void task_scheduler::configure(exec_backend preferred_backend,
     resolved = detect_default_backend();
   }
 #endif
-  backend_.store(resolved, std::memory_order_relaxed);
-  if (max_threads > 0) {
-    max_threads_.store(max_threads, std::memory_order_relaxed);
-  } else {
-    max_threads_.store(
-        std::max<std::size_t>(1U, std::thread::hardware_concurrency()),
-        std::memory_order_relaxed);
-  }
+  const std::size_t resolved_threads =
+      (max_threads > 0U) ? max_threads : default_thread_count();
+  packed_cfg_.store(pack_config(resolved, resolved_threads),
+                    std::memory_order_release);
+}
+
+task_scheduler::config_snapshot task_scheduler::load_snapshot() const noexcept {
+  const std::uint64_t packed = packed_cfg_.load(std::memory_order_acquire);
+  config_snapshot snap{};
+  snap.backend = static_cast<exec_backend>((packed >> 56U) & 0xFFULL);
+  snap.max_threads =
+      std::max<std::size_t>(1U, static_cast<std::size_t>(packed & k_thread_mask));
+  return snap;
 }
 
 exec_backend task_scheduler::active_backend() const noexcept {
-  return backend_.load(std::memory_order_relaxed);
+  return load_snapshot().backend;
 }
 
 std::size_t task_scheduler::max_threads() const noexcept {
-  return max_threads_.load(std::memory_order_relaxed);
+  return load_snapshot().max_threads;
 }
 
 bool task_scheduler::in_parallel_region() noexcept {
@@ -80,5 +101,18 @@ bool task_scheduler::in_parallel_region() noexcept {
 }
 
 int task_scheduler::nesting_depth() noexcept { return g_nesting_depth; }
+
+#ifdef OLED_SIM_HAS_TBB
+std::shared_ptr<tbb::task_arena>
+task_scheduler::acquire_tbb_arena(std::size_t threads) const {
+  const std::size_t clamped = std::max<std::size_t>(1U, threads);
+  const std::scoped_lock lock(arena_mutex_);
+  if (!arena_ || arena_threads_ != clamped) {
+    arena_ = std::make_shared<tbb::task_arena>(static_cast<int>(clamped));
+    arena_threads_ = clamped;
+  }
+  return arena_;
+}
+#endif
 
 } // namespace sim::base

@@ -9,10 +9,12 @@ using Catch::Detail::Approx;
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "osim.hpp"
@@ -1074,5 +1076,83 @@ TEST_CASE("High-barrier EIL-free device achieves tight current conservation, "
     const auto r2 = dd_solver.solve_jv_curve(st, cfg2);
     REQUIRE(r2.status == sim::solver_status::cancelled);
     REQUIRE(r2.message == "Simulation cancelled");
+  }
+
+  SECTION("Multi-threaded concurrent cancellation stops optical TMM, batch "
+          "simulation, and inversion cleanly") {
+    const auto st = make_three_layer_oled_stack();
+
+    // 1. Optical TMM wavelength-loop cancellation.
+    {
+      sim::base::cancel_token tok;
+      sim::tmm_config tcfg{};
+      tcfg.num_wavelengths   = 401;
+      tcfg.use_gpu_if_avail  = false;
+      tcfg.cancel_flag_owner = tok.shared_flag();
+      tcfg.cancel_flag       = tcfg.cancel_flag_owner.get();
+      tok.request_cancel();
+
+      sim::optical_tmm_solver tmm;
+      const auto r = tmm.solve(st, tcfg);
+      REQUIRE(!r.success);
+      REQUIRE(r.message == "Simulation cancelled");
+    }
+
+    // 2. Concurrent cancellation from another thread during batch simulation.
+    {
+      sim::base::cancel_token tok;
+      sim::dd_config dd_cfg{};
+      dd_cfg.v_end_v           = 5.0;
+      dd_cfg.v_step_v          = 0.1;
+      dd_cfg.cancel_flag_owner = tok.shared_flag();
+      dd_cfg.cancel_flag       = dd_cfg.cancel_flag_owner.get();
+
+      std::vector<sim::device_stack> batch(24U, st);
+      sim::oled_simulator engine;
+
+      std::thread canceller([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        tok.request_cancel();
+      });
+      const auto results = engine.run_batch_simulation(batch, dd_cfg);
+      canceller.join();
+
+      REQUIRE(results.size() == batch.size());
+      int cancelled_cnt = 0;
+      for (const auto &r : results) {
+        if (!r.success &&
+            (r.electrical.status == sim::solver_status::cancelled ||
+             (!r.warnings.empty() &&
+              r.warnings.back().find("cancelled") != std::string::npos))) {
+          ++cancelled_cnt;
+        }
+      }
+      REQUIRE(cancelled_cnt >= 1);
+    }
+
+    // 3. Pre-cancelled inversion via cancel_flag_owner executes 0 evaluations.
+    {
+      sim::base::cancel_token tok;
+      tok.request_cancel();
+      sim::dd_config dd_cfg{};
+      dd_cfg.v_end_v           = 4.5;
+      dd_cfg.cancel_flag_owner = tok.shared_flag();
+      dd_cfg.cancel_flag       = dd_cfg.cancel_flag_owner.get();
+
+      sim::experimental_target tgt{};
+      tgt.device_label    = "cancel_inv";
+      tgt.eqe_max_exp_pct = 20.0;
+
+      sim::inversion_config icfg{};
+      icfg.max_evaluations = 24;
+      icfg.num_restarts    = 2;
+
+      sim::oled_simulator engine;
+      const auto inv =
+          engine.invert_literature_device(st, tgt, dd_cfg, {}, {}, icfg);
+      REQUIRE(!inv.success);
+      REQUIRE(inv.evaluations == 0);
+      REQUIRE(inv.message == "Parameter inversion cancelled");
+    }
   }
 }

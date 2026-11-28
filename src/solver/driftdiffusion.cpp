@@ -163,12 +163,22 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
       return ds;
     };
 
+    // Preserve un-compressed exact Newton direction in ws.perturbed_state so
+    // that if non-uniform Bank-Rose compression degrades descent on any step,
+    // line search can fall back cleanly to a uniformly damped exact Newton step.
+    bool applied_br_damp = false;
+    ws.perturbed_state   = ws.delta;
+
     double max_dpsi        = 0.0;
     double max_dlog_active = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
       max_dpsi = std::max(max_dpsi, std::abs(ws.delta[i](0)));
       if (cfg.enable_bipolar) {
-        ws.delta[i](1) = bank_rose_damp(ws.delta[i](1), ws.state[i](1));
+        const double orig_dn = ws.delta[i](1);
+        ws.delta[i](1)       = bank_rose_damp(orig_dn, ws.state[i](1));
+        if (ws.delta[i](1) != orig_dn) {
+          applied_br_damp = true;
+        }
         const bool pinned_n =
             (ws.state[i](1) <= constants::log_theta_min + 1.0e-6 &&
              ws.delta[i](1) < 0.0);
@@ -176,7 +186,11 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
           max_dlog_active = std::max(max_dlog_active, std::abs(ws.delta[i](1)));
         }
       }
-      ws.delta[i](2) = bank_rose_damp(ws.delta[i](2), ws.state[i](2));
+      const double orig_dp = ws.delta[i](2);
+      ws.delta[i](2)       = bank_rose_damp(orig_dp, ws.state[i](2));
+      if (ws.delta[i](2) != orig_dp) {
+        applied_br_damp = true;
+      }
       const bool pinned_p =
           (ws.state[i](2) <= constants::log_theta_min + 1.0e-6 &&
            ws.delta[i](2) < 0.0);
@@ -185,57 +199,103 @@ solver_status solve_bias_point_inplace(assembly::dd_system_workspace &ws,
       }
     }
 
-    double alpha = 1.0;
-    if (max_dpsi > cfg.max_dpsi_vt) {
-      alpha = std::min(alpha, cfg.max_dpsi_vt / max_dpsi);
-    }
-    if (max_dlog_active > cfg.max_dlog_carrier) {
-      alpha = std::min(alpha, cfg.max_dlog_carrier / max_dlog_active);
-    }
+    auto run_line_search = [&](const std::vector<linalg::vec3> &dir_vec,
+                               double dpsi_norm, double dlog_norm,
+                               double &alpha_out, double &t_res_out,
+                               double &t_w_out) -> bool {
+      double alpha = 1.0;
+      if (dpsi_norm > cfg.max_dpsi_vt) {
+        alpha = std::min(alpha, cfg.max_dpsi_vt / dpsi_norm);
+      }
+      if (dlog_norm > cfg.max_dlog_carrier) {
+        alpha = std::min(alpha, cfg.max_dlog_carrier / dlog_norm);
+      }
 
-    bool accepted    = false;
-    double alpha_acc = alpha;
+      for (int ls = 0; ls < 12; ++ls) {
+        for (std::size_t i = 0; i < n; ++i) {
+          ws.trial_state[i](0) = ws.state[i](0) + alpha * dir_vec[i](0);
+          ws.trial_state[i](1) =
+              cfg.enable_bipolar
+                  ? std::clamp(ws.state[i](1) + alpha * dir_vec[i](1),
+                               constants::log_theta_min, s_max)
+                  : constants::log_theta_min;
+          ws.trial_state[i](2) =
+              std::clamp(ws.state[i](2) + alpha * dir_vec[i](2),
+                         constants::log_theta_min, s_max);
+        }
+        assembly::dd_assembler::evaluate_residuals(
+            ws, stack, cfg, voltage_v, ws.trial_state, ws.perturbed_res);
+        const double tr =
+            assembly::dd_assembler::compute_residual_norm(ws.perturbed_res);
+        const double tw = assembly::dd_assembler::compute_weighted_residual_norm(
+            ws, ws.trial_state, ws.perturbed_res, cfg);
+
+        // Strict monotone residual guard: never allow trial_res to rise above
+        // current res (or newton_abs_tol floor) even when weighted residual
+        // improves, eliminating non-monotone 25% residual climbs.
+        const bool strict_decrease =
+            std::isfinite(tr) && std::isfinite(tw) &&
+            (tr < res * (1.0 - 1.0e-4 * alpha) ||
+             (tr <= cfg.newton_abs_tol && tw < 1.0e-3) ||
+             (tw < w_res * (1.0 - 1.0e-4 * alpha) &&
+              tr <= std::max(res, cfg.newton_abs_tol)));
+        if (strict_decrease) {
+          alpha_out = alpha;
+          t_res_out = tr;
+          t_w_out   = tw;
+          return true;
+        }
+        if (ls + 1 < 12) {
+          alpha *= 0.5;
+        }
+      }
+      return false;
+    };
+
+    double alpha_acc = 1.0;
     double trial_res = res;
     double trial_w   = w_res;
-    for (int ls = 0; ls < 12; ++ls) {
-      for (std::size_t i = 0; i < n; ++i) {
-        ws.trial_state[i](0) = ws.state[i](0) + alpha * ws.delta[i](0);
-        ws.trial_state[i](1) =
-            cfg.enable_bipolar
-                ? std::clamp(ws.state[i](1) + alpha * ws.delta[i](1),
-                             constants::log_theta_min, s_max)
-                : constants::log_theta_min;
-        ws.trial_state[i](2) =
-            std::clamp(ws.state[i](2) + alpha * ws.delta[i](2),
-                       constants::log_theta_min, s_max);
-      }
-      assembly::dd_assembler::evaluate_residuals(
-          ws, stack, cfg, voltage_v, ws.trial_state, ws.perturbed_res);
-      trial_res =
-          assembly::dd_assembler::compute_residual_norm(ws.perturbed_res);
-      trial_w = assembly::dd_assembler::compute_weighted_residual_norm(
-          ws, ws.trial_state, ws.perturbed_res, cfg);
+    bool accepted    = run_line_search(ws.delta, max_dpsi, max_dlog_active,
+                                       alpha_acc, trial_res, trial_w);
 
-      const bool strict_decrease =
-          std::isfinite(trial_res) && std::isfinite(trial_w) &&
-          (trial_res < res * (1.0 - 1.0e-4 * alpha) ||
-           (trial_res < cfg.newton_abs_tol && trial_w < 1.0e-3) ||
-           (trial_w < w_res * (1.0 - 1.0e-4 * alpha) &&
-            trial_res <= std::max(res * 1.25, cfg.newton_abs_tol)));
-      if (strict_decrease) {
-        accepted  = true;
-        alpha_acc = alpha;
-        break;
+    // If Bank-Rose componentwise compression broke Newton descent, retry once
+    // with the exact uniformly-damped Newton direction (ws.perturbed_state).
+    if (!accepted && applied_br_damp) {
+      double raw_dlog = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        if (cfg.enable_bipolar) {
+          const bool pinned_n =
+              (ws.state[i](1) <= constants::log_theta_min + 1.0e-6 &&
+               ws.perturbed_state[i](1) < 0.0);
+          if (!pinned_n) {
+            raw_dlog = std::max(raw_dlog, std::abs(ws.perturbed_state[i](1)));
+          }
+        }
+        const bool pinned_p =
+            (ws.state[i](2) <= constants::log_theta_min + 1.0e-6 &&
+             ws.perturbed_state[i](2) < 0.0);
+        if (!pinned_p) {
+          raw_dlog = std::max(raw_dlog, std::abs(ws.perturbed_state[i](2)));
+        }
       }
-      if (ls + 1 < 12) {
-        alpha *= 0.5;
+      accepted = run_line_search(ws.perturbed_state, max_dpsi, raw_dlog,
+                                 alpha_acc, trial_res, trial_w);
+      if (accepted) {
+        max_dlog_active = raw_dlog;
       }
     }
 
     if (!accepted) {
+      // Only treat a failed line search as converged when Newton has reached
+      // the IEEE-754 roundoff fixed point (step < 1e-9 with tight weighted
+      // residual and relative/scaled residual floor — no loose weak escape).
       const double full_step_inf = std::max(max_dpsi, max_dlog_active);
-      if (full_step_inf < 1.0e-6 && res < cfg.newton_abs_tol * 100.0 &&
-          w_res < 1.0e-3) {
+      const double roundoff_res_cap =
+          std::max(cfg.newton_abs_tol * 20.0,
+                   cfg.newton_rel_tol * std::max(1.0, res0));
+      if ((res <= cfg.newton_abs_tol && w_res < 1.0e-3) ||
+          (full_step_inf < 1.0e-9 && res <= roundoff_res_cap &&
+           w_res < 1.0e-3)) {
         iters_out = iter;
         res_out   = res;
         return solver_status::converged;
@@ -273,11 +333,15 @@ dd_state_1d export_state(const assembly::dd_system_workspace &ws,
   const std::size_t n = ws.grid.num_cells();
   const double vt     = ws.scale.voltage_scale_v;
 
-  std::vector<linalg::vec3> dummy_res(n);
-  std::vector<double> jn_hat, jp_hat, recomb_si;
+  // Reuse workspace scratch buffers to avoid 4 heap allocations per voltage
+  // point during J-V continuation.
+  ws.export_res_buf.resize(n);
+  auto &jn_hat    = ws.export_jn_buf;
+  auto &jp_hat    = ws.export_jp_buf;
+  auto &recomb_si = ws.export_recomb_buf;
   assembly::dd_assembler::evaluate_residuals(ws, stack, cfg, voltage_v,
-                                             ws.state, dummy_res, &jn_hat,
-                                             &jp_hat, &recomb_si);
+                                             ws.state, ws.export_res_buf,
+                                             &jn_hat, &jp_hat, &recomb_si);
 
   const fem::contact_boundary bc = fem::compute_contact_boundary(
       ws.grid, ws.scale, ws.cells, stack, cfg, ws.v_bi_v, voltage_v, ws.state,
@@ -693,6 +757,11 @@ drift_diffusion_solver::solve_batch(const std::vector<device_stack> &stacks,
   std::vector<dd_result> results(stacks.size());
   auto &sched = base::task_scheduler::instance();
   sched.parallel_for(0, stacks.size(), [&](std::size_t i) {
+    if (cfg.is_cancelled()) {
+      results[i].status  = solver_status::cancelled;
+      results[i].message = "Simulation cancelled";
+      return;
+    }
     try {
       results[i] = solve_jv_curve(stacks[i], cfg);
     } catch (const std::exception &exc) {

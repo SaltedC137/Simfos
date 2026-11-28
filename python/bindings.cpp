@@ -12,15 +12,20 @@ namespace py = pybind11;
 
 namespace {
 
-// Zero-copy NumPy array returning ownership via py::capsule (P1-12).
+// Zero-copy NumPy array returning ownership via py::capsule (P1-12),
+// guarded by std::unique_ptr for strong exception safety if capsule/array
+// construction throws.
 py::array_t<double> vector_to_numpy_zerocopy(std::vector<double> vec) {
-  auto *heap_vec = new std::vector<double>(std::move(vec));
-  py::capsule free_when_done(heap_vec, [](void *ptr) {
+  auto heap_vec = std::make_unique<std::vector<double>>(std::move(vec));
+  const auto n  = static_cast<py::ssize_t>(heap_vec->size());
+  double *data  = heap_vec->data();
+  py::capsule free_when_done(heap_vec.get(), [](void *ptr) {
     delete static_cast<std::vector<double> *>(ptr);
   });
-  return py::array_t<double>({static_cast<py::ssize_t>(heap_vec->size())},
-                             {static_cast<py::ssize_t>(sizeof(double))},
-                             heap_vec->data(), free_when_done);
+  auto *raw_owner = heap_vec.release();
+  (void)raw_owner;
+  return py::array_t<double>({n}, {static_cast<py::ssize_t>(sizeof(double))},
+                             data, free_when_done);
 }
 
 } // namespace
@@ -181,7 +186,14 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def_readwrite("num_u_spp", &sim::tmm_config::num_u_spp)
       .def_readwrite("u_max", &sim::tmm_config::u_max)
       .def_readwrite("max_dipole_z_pts", &sim::tmm_config::max_dipole_z_pts)
-      .def_readwrite("use_gpu_if_avail", &sim::tmm_config::use_gpu_if_avail);
+      .def_readwrite("use_gpu_if_avail", &sim::tmm_config::use_gpu_if_avail)
+      .def(
+          "attach_cancel_token",
+          [](sim::tmm_config &cfg, sim::base::cancel_token &tok) {
+            cfg.cancel_flag_owner = tok.shared_flag();
+            cfg.cancel_flag       = cfg.cancel_flag_owner.get();
+          },
+          py::keep_alive<1, 2>());
 
   py::class_<sim::exciton_params>(m, "exciton_params")
       .def(py::init<>())
@@ -202,7 +214,14 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def_readwrite("is_phosphorescent",
                      &sim::exciton_params::is_phosphorescent)
       .def_readwrite("anchor_rates_to_plqy",
-                     &sim::exciton_params::anchor_rates_to_plqy);
+                     &sim::exciton_params::anchor_rates_to_plqy)
+      .def(
+          "attach_cancel_token",
+          [](sim::exciton_params &cfg, sim::base::cancel_token &tok) {
+            cfg.cancel_flag_owner = tok.shared_flag();
+            cfg.cancel_flag       = cfg.cancel_flag_owner.get();
+          },
+          py::keep_alive<1, 2>());
 
   py::class_<sim::experimental_target>(m, "experimental_target")
       .def(py::init<>())
@@ -253,22 +272,27 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def_static("has_cuda_backend", &sim::oled_simulator::has_cuda_backend)
       .def(
           "run_full_simulation_json",
-          [](const sim::oled_simulator &self, const sim::device_stack &stack,
-             const sim::dd_config &dd_cfg, const sim::tmm_config &tmm_cfg,
-             const sim::exciton_params &exc_params) {
-            const auto res =
-                self.run_full_simulation(stack, dd_cfg, tmm_cfg, exc_params);
+          [](const sim::oled_simulator &self, const sim::device_stack& stack,
+             const sim::dd_config& dd_cfg, const sim::tmm_config& tmm_cfg,
+             const sim::exciton_params& exc_params) {
+            // Arguments are copied by value while GIL is held; release GIL only
+            // after snapshots are isolated from Python-side mutation.
+            sim::simulation_result res;
+            {
+              py::gil_scoped_release release;
+              res =
+                  self.run_full_simulation(stack, dd_cfg, tmm_cfg, exc_params);
+            }
             return sim::to_json_string(res, -1);
           },
-          py::call_guard<py::gil_scoped_release>(), py::arg("stack"),
-          py::arg("dd_cfg")     = sim::dd_config{},
+          py::arg("stack"), py::arg("dd_cfg") = sim::dd_config{},
           py::arg("tmm_cfg")    = sim::tmm_config{},
           py::arg("exc_params") = sim::exciton_params{})
       .def(
           "run_full_simulation_arrays",
-          [](const sim::oled_simulator &self, const sim::device_stack &stack,
-             const sim::dd_config &dd_cfg, const sim::tmm_config &tmm_cfg,
-             const sim::exciton_params &exc_params) {
+          [](const sim::oled_simulator &self, const sim::device_stack& stack,
+             const sim::dd_config& dd_cfg, const sim::tmm_config& tmm_cfg,
+             const sim::exciton_params& exc_params) {
             sim::simulation_result res;
             {
               py::gil_scoped_release release;
@@ -305,11 +329,14 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def(
           "run_batch_simulation_json",
           [](const sim::oled_simulator &self,
-             const std::vector<sim::device_stack> &stacks,
-             const sim::dd_config &dd_cfg, const sim::tmm_config &tmm_cfg,
-             const sim::exciton_params &exc_params) {
-            const auto results =
-                self.run_batch_simulation(stacks, dd_cfg, tmm_cfg, exc_params);
+             const std::vector<sim::device_stack>& stacks, const sim::dd_config& dd_cfg,
+             const sim::tmm_config& tmm_cfg, const sim::exciton_params& exc_params) {
+            std::vector<sim::simulation_result> results;
+            {
+              py::gil_scoped_release release;
+              results =
+                  self.run_batch_simulation(stacks, dd_cfg, tmm_cfg, exc_params);
+            }
             std::vector<std::string> out;
             out.reserve(results.size());
             for (const auto &r : results) {
@@ -317,23 +344,25 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
             }
             return out;
           },
-          py::call_guard<py::gil_scoped_release>(), py::arg("stacks"),
-          py::arg("dd_cfg")     = sim::dd_config{},
+          py::arg("stacks"), py::arg("dd_cfg") = sim::dd_config{},
           py::arg("tmm_cfg")    = sim::tmm_config{},
           py::arg("exc_params") = sim::exciton_params{})
       .def(
           "invert_literature_device_json",
-          [](const sim::oled_simulator &self, const sim::device_stack &stack,
-             const sim::experimental_target &target,
-             const sim::dd_config &dd_cfg, const sim::tmm_config &tmm_cfg,
-             const sim::exciton_params &exc_params,
-             const sim::inversion_config &inv_cfg) {
-            const auto res = self.invert_literature_device(
-                stack, target, dd_cfg, tmm_cfg, exc_params, inv_cfg);
+          [](const sim::oled_simulator &self, const sim::device_stack& stack,
+             const sim::experimental_target& target, const sim::dd_config& dd_cfg,
+             const sim::tmm_config& tmm_cfg, const sim::exciton_params& exc_params,
+             sim::inversion_config inv_cfg) {
+            sim::inversion_result res;
+            {
+              py::gil_scoped_release release;
+              res = self.invert_literature_device(stack, target, dd_cfg,
+                                                  tmm_cfg, exc_params, inv_cfg);
+            }
             return sim::to_json_string(res, -1);
           },
-          py::call_guard<py::gil_scoped_release>(), py::arg("stack"),
-          py::arg("target"), py::arg("dd_cfg") = sim::dd_config{},
+          py::arg("stack"), py::arg("target"),
+          py::arg("dd_cfg")     = sim::dd_config{},
           py::arg("tmm_cfg")    = sim::tmm_config{},
           py::arg("exc_params") = sim::exciton_params{},
           py::arg("inv_cfg")    = sim::inversion_config{});

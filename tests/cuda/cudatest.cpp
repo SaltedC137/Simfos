@@ -93,10 +93,10 @@ TEST_CASE("2D CUDA Optical TMM matches CPU solver across all 5 channels and "
                          r_gpu1.absorption_fraction;
   REQUIRE(sum_gpu == Approx(1.0).margin(1e-9));
 
-  // Verify second GPU call hit the MFEM-style device scratch pool (P0-14)!
+  
   REQUIRE(mm.stats().pool_hits >= 1U);
 
-  // Verify MFEM memory<double> host <-> CUDA device state machine transitions!
+
   sim::base::memory<double> dev_buf(64U);
   double *hw = dev_buf.host_write();
   for (std::size_t i = 0; i < 64U; ++i) {
@@ -468,4 +468,129 @@ TEST_CASE("4-thread concurrent CUDA GPU Optical TMM stress test matches CPU",
     w.join();
   }
   REQUIRE(failures.load() == 0);
+}
+
+TEST_CASE("GPU device-resident vector fill, async memory<T> sync safety, "
+          "managed memory, 256 MB pool byte cap, and 8-thread multi-stream TMM",
+          "[cuda][memory][concurrency]") {
+  REQUIRE(sim::oled_simulator::has_cuda_backend());
+  auto &mm = sim::base::memory_manager::instance();
+
+  // 1. vector(n, init_val, memory_type::device) remains device-resident.
+  {
+    sim::linalg::vector v_dev(512U, 3.25, sim::base::memory_type::device);
+    REQUIRE(v_dev.mem().is_device_valid());
+    REQUIRE(!v_dev.mem().is_host_valid());
+
+    v_dev.fill(-7.5);
+    REQUIRE(v_dev.mem().is_device_valid());
+    REQUIRE(!v_dev.mem().is_host_valid());
+
+    const double *h = v_dev.host_read();
+    REQUIRE(h[0] == Approx(-7.5));
+    REQUIRE(h[511] == Approx(-7.5));
+  }
+
+  // 2. Async H2D immediately followed by host_write() and reset() must
+  // synchronize pending stream so DMA never observes corrupted/freed host buffer.
+  {
+    for (int iter = 0; iter < 8; ++iter) {
+      sim::base::memory<double> buf(4096U);
+      double *hw = buf.host_write();
+      for (std::size_t i = 0; i < 4096U; ++i) {
+        hw[i] = static_cast<double>(iter * 10000 + static_cast<int>(i));
+      }
+      const double *d_ptr = buf.device_read();
+      REQUIRE(d_ptr != nullptr);
+      REQUIRE(buf.has_async_pending());
+      // Overwrite host immediately; must sync pending H2D DMA first!
+      double *hw2 = buf.host_write();
+      REQUIRE(!buf.has_async_pending());
+      hw2[0] = -1.0;
+      buf.reset();
+    }
+  }
+
+  // 3. memory_type::managed unified memory round-trip.
+  {
+    sim::base::memory<double> mgd(128U, sim::base::memory_type::managed);
+    REQUIRE(mgd.is_managed());
+    REQUIRE(mgd.is_host_valid());
+    REQUIRE(mgd.is_device_valid());
+    mgd.host_write()[64] = 42.5;
+    REQUIRE(mgd.device_read() != nullptr);
+    REQUIRE(mgd.host_read()[64] == Approx(42.5));
+  }
+
+  // 4. Device scratch pool total byte cap enforcement.
+  {
+    const std::size_t orig_cap = mm.max_device_pool_bytes();
+    mm.purge_device_pool();
+    mm.set_max_device_pool_bytes(16U * 1024U); // 16 KiB cap
+
+    std::size_t a1 = 0, a2 = 0, a3 = 0;
+    void *p1 = mm.acquire_device_scratch(12U * 1024U, a1);
+    void *p2 = mm.acquire_device_scratch(12U * 1024U, a2);
+    void *p3 = mm.acquire_device_scratch(32U * 1024U, a3); // Exceeds cap
+    mm.release_device_scratch(p1, a1);
+    REQUIRE(mm.cached_device_pool_bytes() <= 16U * 1024U);
+    mm.release_device_scratch(p2, a2);
+    REQUIRE(mm.cached_device_pool_bytes() <= 16U * 1024U);
+    mm.release_device_scratch(p3, a3);
+    REQUIRE(mm.cached_device_pool_bytes() <= 16U * 1024U);
+
+    mm.set_max_device_pool_bytes(orig_cap);
+  }
+
+  // 5. 8-thread multi-stream GPU TMM stress test (coalesced pinned H2D/D2H +
+  // warp-shuffle 4-region kernel) matching CPU to < 1e-6.
+  {
+    constexpr int k_threads = 8;
+    constexpr int k_iters   = 8;
+    std::vector<sim::device_stack> stacks(k_threads);
+    std::vector<sim::tmm_result> refs(k_threads);
+    sim::optical_tmm_solver tmm;
+    sim::tmm_config cfg_cpu{};
+    cfg_cpu.use_gpu_if_avail = false;
+    cfg_cpu.num_wavelengths  = 51;
+    sim::tmm_config cfg_gpu  = cfg_cpu;
+    cfg_gpu.use_gpu_if_avail = true;
+
+    for (int t = 0; t < k_threads; ++t) {
+      stacks[static_cast<std::size_t>(t)] = make_green_cavity_stack();
+      stacks[static_cast<std::size_t>(t)].layers[0].thickness_nm =
+          25.0 + 5.0 * static_cast<double>(t);
+      refs[static_cast<std::size_t>(t)] =
+          tmm.solve(stacks[static_cast<std::size_t>(t)], cfg_cpu);
+      REQUIRE(refs[static_cast<std::size_t>(t)].success);
+    }
+
+    std::atomic<int> err_cnt{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      workers.emplace_back([&, t]() {
+        sim::optical_tmm_solver local_tmm;
+        const auto &st  = stacks[static_cast<std::size_t>(t)];
+        const auto &ref = refs[static_cast<std::size_t>(t)];
+        for (int it = 0; it < k_iters; ++it) {
+          const auto r = local_tmm.solve(st, cfg_gpu);
+          if (!r.success ||
+              std::abs(r.outcoupling_efficiency - ref.outcoupling_efficiency) >
+                  1e-6 ||
+              std::abs(r.mean_purcell_factor - ref.mean_purcell_factor) >
+                  1e-6 ||
+              std::abs(r.spp_fraction - ref.spp_fraction) > 1e-6 ||
+              std::abs(r.absorption_fraction - ref.absorption_fraction) >
+                  1e-6) {
+            err_cnt.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto &w : workers) {
+      w.join();
+    }
+    REQUIRE(err_cnt.load() == 0);
+  }
 }

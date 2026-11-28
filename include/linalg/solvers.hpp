@@ -1,7 +1,7 @@
 /**
  * @file solvers.hpp
  * @brief Banded partial-pivoting LU solver (bandwidth 5 fallback for 3x3
- *        block-tridiagonal DD Jacobians) and MFEM-style Krylov solvers (CG,
+ *        block-tridiagonal DD Jacobians) and Krylov solvers (CG,
  *        restarted GMRES) (namespace sim::linalg)
  */
 #pragma once
@@ -53,6 +53,7 @@ private:
   std::size_t ku_   = 0;
   std::size_t ldab_ = 0; // 2*kl + ku + 1
   bool factored_    = false;
+  double piv_tol_   = 1.0e-30;
   std::vector<double> ab_;
   std::vector<std::size_t> piv_;
 };
