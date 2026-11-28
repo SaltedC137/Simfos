@@ -1261,7 +1261,8 @@ def plot_fig0_overview(
         loc="lower right",
     )
 
-    # (b) SciPy Gauss-Fermi BVP carrier densities
+    # (b) SciPy Gauss-Fermi BVP carrier densities 
+    
     ax = axes[0, 1]
     style_axis(ax)
     z = gf_d["z_nm"]
