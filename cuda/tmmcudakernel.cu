@@ -841,7 +841,7 @@ __global__ void batch_block_thomas_soa_kernel(
 
 extern "C" {
 
-// ---- Memory Manager CUDA C-ABI Hooks ----
+// Memory Manager CUDA C-ABI Hooks.
 
 int oled_sim_cuda_mem_available(void) {
   int count = 0;
@@ -963,7 +963,7 @@ int oled_sim_cuda_stream_sync(void *stream) {
              : -1;
 }
 
-// ---- Optical TMM GPU Entry ----
+// Optical TMM GPU Entry.
 
 int oled_sim_cuda_tmm_available(void) { return oled_sim_cuda_mem_available(); }
 
@@ -1168,7 +1168,7 @@ int oled_sim_cuda_tmm_spectrum_dispersive(
       out_purcell, out_air, out_sub, out_wg, out_spp, out_abs, out_air_normal);
 }
 
-// ---- Coalesced SoA Batched 3x3 Block-Thomas GPU Entry ----
+// Coalesced SoA Batched 3x3 Block-Thomas GPU Entry.
 
 int oled_sim_cuda_batch_block_thomas_soa(int batch_size, int n_cells,
                                          const double *lower_soa,

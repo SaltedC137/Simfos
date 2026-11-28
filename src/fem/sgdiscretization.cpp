@@ -158,7 +158,7 @@ void compute_gsg_face_flux(double psi_l, double sn_l, double sp_l,
     return 1.0 / std::max(resist, 1.0e-30);
   };
 
-  // ---- Electron GSG flux (skipped cleanly in unipolar hole-only mode) ----
+  // Electron GSG flux (skipped cleanly in unipolar hole-only mode).
   jn_hat_out = 0.0;
   if (derivs_out != nullptr) {
     *derivs_out = gsg_face_flux_derivs{};
@@ -232,7 +232,7 @@ void compute_gsg_face_flux(double psi_l, double sn_l, double sp_l,
     }
   }
 
-  // ---- Hole GSG flux ----
+  // Hole GSG flux.
   const double mu_pl =
       compute_mobility(mat_l, false, e_l, theta_pl * mat_l.dos_sites_m3,
                        stack.temperature_k, cfg.mobility_mode);

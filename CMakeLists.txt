@@ -289,7 +289,7 @@ if(BUILD_OLED_SIM_PYTHON AND TARGET pybind11::module)
     message(STATUS "Configured Python native extension module: oled_simulator_cpp (${Python3_EXECUTABLE})")
 endif()
 
-# ---- Install & CMake Package Config Export ----
+# Install & CMake Package Config Export
 install(TARGETS oledsim
     EXPORT oled_simulatorTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"

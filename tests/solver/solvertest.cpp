@@ -106,9 +106,7 @@ sim::device_stack make_three_layer_oled_stack() {
 
 } // namespace
 
-// ============================================================================
 // 1. OPTICAL TMM ANALYTICAL GOLDEN TRUTHS (P0-2, P1-6)
-// ============================================================================
 
 TEST_CASE("Optical TMM matches uniform medium F=1, Barnes (1998) exact PEC "
           "mirror Purcell curves, and 5-channel energy conservation",
@@ -240,9 +238,7 @@ TEST_CASE("Optical TMM matches uniform medium F=1, Barnes (1998) exact PEC "
   }
 }
 
-// ============================================================================
 // 2. EXCITON KINETICS ANALYTICAL GOLDEN TRUTHS (P0-1, P0-4)
-// ============================================================================
 
 TEST_CASE("Exciton kinetics obeys PLQY monotonicity, Baldo TTA J50, and "
           "detailed balance",
@@ -394,9 +390,7 @@ TEST_CASE("Exciton kinetics obeys PLQY monotonicity, Baldo TTA J50, and "
   }
 }
 
-// ============================================================================
 // 3. DRIFT-DIFFUSION ANALYTICAL & NUMERICAL VERIFICATION
-// ============================================================================
 
 TEST_CASE("Multilayer heterojunction equilibrium has zero leakage even with "
           "Gauss-Fermi, Langevin, and Schottky lowering enabled",
@@ -522,9 +516,7 @@ TEST_CASE("Analytic 3x3 block-tridiagonal Jacobian matches 3-color FD Jacobian "
   REQUIRE(full.eqe_max_percent < 40.0);
 }
 
-// ============================================================================
 // 4. NERRE LITERATURE PARSER & SYNTHETIC GROUND-TRUTH INVERSION (P0-9..P0-13)
-// ============================================================================
 
 TEST_CASE("Stack parser preserves Ir(MDQ)2(acac), PEDOT:PSS HIL, n-doped "
           "Bphen:LiH ETL, and real NERRE JSON records",
@@ -698,9 +690,7 @@ TEST_CASE("Parameter inversion clamps low-voltage JV targets to curve.front() "
   REQUIRE(inv_cancelled.evaluations == 0);
 }
 
-// ============================================================================
 // 5. REGRESSION TESTS FOR PARSER, LITERATURE JSON, DD CONVERGENCE & CANCEL
-// ============================================================================
 
 namespace {
 
@@ -1159,9 +1149,7 @@ TEST_CASE("High-barrier EIL-free device achieves tight current conservation, "
   }
 }
 
-// ============================================================================
 // 6. SIMSALABIM CODE-TO-CODE 1D DRIFT-DIFFUSION CROSS-VALIDATION
-// ============================================================================
 
 TEST_CASE("Drift-diffusion solver matches SIMsalabim v5.37 steady-state 1D "
           "references (Test 4 SCLC+diffusion, Test 2 Poole-Frenkel Murgatroyd, "
@@ -1381,9 +1369,7 @@ TEST_CASE("Drift-diffusion solver matches SIMsalabim v5.37 steady-state 1D "
   }
 }
 
-// ============================================================================
 // 7. OPTICAL DISPERSION, NORMAL VS HEMISPHERICAL CIE & LITERATURE VON CRITERIA
-// ============================================================================
 
 TEST_CASE("Optical dispersion tables, trapezoidal integration, normal vs "
           "hemispherical CIE, exciplex FWHM, and literature Von criteria",
