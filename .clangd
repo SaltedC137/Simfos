@@ -3,7 +3,7 @@ CompileFlags:
 
 ---
 If:
-  PathMatch: .*\.cu$
+  PathMatch: .*\.cu(h)?$
 CompileFlags:
   Remove:
     - -forward-unknown-to-host-compiler
@@ -21,31 +21,20 @@ CompileFlags:
   Add:
     - -I/home/sallyface/project/oled/NERRE/src/oled_simulator/include
     - -I/home/sallyface/project/oled/NERRE/src/oled_simulator
-    - -xcuda
-    - --cuda-host-only
-    - -nocudainc
-    - -nocudalib
-    - --cuda-gpu-arch=sm_89
-    - -Wno-unknown-cuda-version
-    - -std=c++17
-    - -DOLED_SIM_HAS_CUDA=1
-    - -DCUDA_VERSION=12080
-    - -D__host__=__attribute__((host))
-    - -D__device__=__attribute__((device))
-    - -D__global__=__attribute__((global))
-    - -D__shared__=__attribute__((shared))
-    - -D__constant__=__attribute__((constant))
-    - -D__forceinline__=__attribute__((always_inline)) inline
-    - -isystem
-    - /usr/include/c++/15
-    - -isystem
-    - /usr/include/c++/15/x86_64-redhat-linux
     - -Iinclude
     - -I.
+    - -xcuda
+    - --cuda-host-only
+    - --cuda-path=/usr/local/cuda
+    - --cuda-gpu-arch=sm_89
+    - -Wno-unknown-cuda-version
+    - -std=c++20
+    - -DOLED_SIM_HAS_CUDA=1
+    - -DCUDA_VERSION=12080
     - -isystem
-    - /usr/local/cuda/targets/x86_64-linux/include
+    - /usr/include/c++/17
     - -isystem
-    - /usr/local/cuda/targets/x86_64-linux/include/cccl
+    - /usr/include/c++/17/x86_64-redhat-linux
     - -isystem
     - /usr/include/eigen3
     - -include
@@ -54,9 +43,3 @@ CompileFlags:
     - cuda_runtime.h
     - -include
     - device_launch_parameters.h
-    - -include
-    - __clang_cuda_libdevice_declares.h
-    - -include
-    - __clang_cuda_device_functions.h
-    - -include
-    - __clang_cuda_math.h

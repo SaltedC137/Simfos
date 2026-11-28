@@ -180,7 +180,11 @@ if(BUILD_OLED_SIM_CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_EXTENSIONS OFF)
-    list(APPEND OLED_SIM_EXTRA_SOURCES cuda/tmmcudakernel.cu)
+    list(APPEND OLED_SIM_EXTRA_SOURCES
+        cuda/cudamem.cu
+        cuda/tmmkernel.cu
+        cuda/thomaskernel.cu
+    )
     message(STATUS
         "CUDA GPU backend enabled via nvcc: ${CMAKE_CUDA_COMPILER} "
         "(v${CMAKE_CUDA_COMPILER_VERSION}, architectures: ${CMAKE_CUDA_ARCHITECTURES}, runtime: Shared)"

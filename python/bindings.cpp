@@ -354,8 +354,47 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
                 vector_to_numpy_zerocopy(std::move(res.optical.wavelengths_nm));
             d["el_spectrum_norm"] = vector_to_numpy_zerocopy(
                 std::move(res.optical.el_spectrum_norm));
+            d["el_spectrum_normal_norm"] = vector_to_numpy_zerocopy(
+                std::move(res.optical.el_spectrum_normal_norm));
             d["purcell_factor"] =
                 vector_to_numpy_zerocopy(std::move(res.optical.purcell_factor));
+            d["eta_out_lambda"] =
+                vector_to_numpy_zerocopy(std::move(res.optical.eta_out_lambda));
+
+            std::vector<double> rj;
+            std::vector<double> reqe;
+            std::vector<double> rlum;
+            rj.reserve(res.exciton.rolloff_curve.size());
+            reqe.reserve(res.exciton.rolloff_curve.size());
+            rlum.reserve(res.exciton.rolloff_curve.size());
+            for (const auto &pt : res.exciton.rolloff_curve) {
+              rj.push_back(pt.j_ma_cm2);
+              reqe.push_back(pt.eqe * 100.0);
+              rlum.push_back(pt.luminance_cd_m2);
+            }
+            d["rolloff_j_ma_cm2"] = vector_to_numpy_zerocopy(std::move(rj));
+            d["rolloff_eqe_pct"]  = vector_to_numpy_zerocopy(std::move(reqe));
+            d["rolloff_luminance_cd_m2"] =
+                vector_to_numpy_zerocopy(std::move(rlum));
+
+            std::vector<double> iv_v;
+            std::vector<double> iv_j;
+            std::vector<double> iv_g;
+            std::vector<double> iv_w;
+            iv_v.reserve(res.electrical.iv_curve.size());
+            iv_j.reserve(res.electrical.iv_curve.size());
+            iv_g.reserve(res.electrical.iv_curve.size());
+            iv_w.reserve(res.electrical.iv_curve.size());
+            for (const auto &pt : res.electrical.iv_curve) {
+              iv_v.push_back(pt.voltage_v);
+              iv_j.push_back(pt.j_total_ma_cm2);
+              iv_g.push_back(pt.charge_balance_gamma);
+              iv_w.push_back(pt.eml_recomb_width_m);
+            }
+            d["iv_voltage_v"]       = vector_to_numpy_zerocopy(std::move(iv_v));
+            d["iv_j_ma_cm2"]        = vector_to_numpy_zerocopy(std::move(iv_j));
+            d["iv_gamma"]           = vector_to_numpy_zerocopy(std::move(iv_g));
+            d["iv_eml_width_m"]     = vector_to_numpy_zerocopy(std::move(iv_w));
             return d;
           },
           py::arg("stack"), py::arg("dd_cfg") = sim::dd_config{},
