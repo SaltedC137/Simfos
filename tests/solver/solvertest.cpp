@@ -797,7 +797,9 @@ TEST_CASE("Host vs emitter role separation, Host:Guest EML, Mg:Ag cathode, "
     sim::oled_simulator engine;
     const auto res = engine.run_full_simulation(b.stack, dd_cfg);
     REQUIRE(res.success);
-    REQUIRE(res.eqe_max_percent > 10.0);
+    // Bare Mg:Ag (-3.70 eV) on unified PO-T2T (-2.80 eV) carries a realistic
+    // 0.90 eV electron injection barrier at 5.5 V (moderate charge balance).
+    REQUIRE(res.eqe_max_percent > 2.0);
     REQUIRE(res.eqe_max_percent < 35.0);
   }
 
@@ -1153,6 +1155,344 @@ TEST_CASE("High-barrier EIL-free device achieves tight current conservation, "
       REQUIRE(!inv.success);
       REQUIRE(inv.evaluations == 0);
       REQUIRE(inv.message == "Parameter inversion cancelled");
+    }
+  }
+}
+
+// ============================================================================
+// 6. SIMSALABIM CODE-TO-CODE 1D DRIFT-DIFFUSION CROSS-VALIDATION
+// ============================================================================
+
+TEST_CASE("Drift-diffusion solver matches SIMsalabim v5.37 steady-state 1D "
+          "references (Test 4 SCLC+diffusion, Test 2 Poole-Frenkel Murgatroyd, "
+          "Test 3 bipolar double-injection)",
+          "[solver][drift_diffusion][simsalabim]") {
+  auto interp_j_a_m2 = [](const std::vector<sim::dd_iv_point> &iv,
+                          double v_target) -> double {
+    for (std::size_t i = 1U; i < iv.size(); ++i) {
+      const double v0 = iv[i - 1U].voltage_v;
+      const double v1 = iv[i].voltage_v;
+      if (v0 <= v_target && v_target <= v1) {
+        const double j0 = iv[i - 1U].j_total_a_m2;
+        const double j1 = iv[i].j_total_a_m2;
+        const double w =
+            (v1 > v0 + 1.0e-12) ? ((v_target - v0) / (v1 - v0)) : 0.0;
+        return j0 * (1.0 - w) + j1 * w;
+      }
+    }
+    return -1.0;
+  };
+
+  // Reference checkpoints from kostergroup/SIMsalabim (data/03_simsalabim_dd_reference):
+  //   L = 200 nm, eps_r = 22, E_c = -2.0 eV, E_v = -6.0 eV, W_L = W_R = -2.0 eV,
+  //   N_c = 1e26 m^-3, T = 295 K, mu_n = mu_p = 1e-7 m^2/(V*s), Boltzmann stats.
+  SECTION("SIMsalabim Test 4: SCLC with diffusion regime (constant mobility)") {
+    sim::device_stack st{};
+    st.name                 = "SIMsalabim_Test4";
+    st.temperature_k        = 295.0;
+    st.anode_work_func_ev   = -2.0;
+    st.cathode_work_func_ev = -2.0;
+
+    sim::layer_spec l1{};
+    l1.label                          = "L1";
+    l1.role                           = sim::layer_role::eml;
+    l1.thickness_nm                   = 200.0;
+    l1.is_emitting                    = true;
+    l1.material.name                  = "L1";
+    l1.material.homo_ev               = -6.0;
+    l1.material.lumo_ev               = -2.0;
+    l1.material.mu_e_m2_vs            = 1.0e-7;
+    l1.material.mu_h_m2_vs            = 1.0e-7;
+    l1.material.relative_permittivity = 22.0;
+    l1.material.dos_sites_m3          = 1.0e26;
+    l1.material.dos_sigma_ev          = 0.0;
+    l1.material.langevin_prefactor    = 1.0;
+    st.layers.push_back(l1);
+
+    sim::dd_config cfg{};
+    cfg.mobility_mode            = sim::mobility_model::constant;
+    cfg.stats_mode               = sim::statistics_model::boltzmann;
+    cfg.mesh_mode                = sim::mesh_grading_mode::tanh_interface;
+    cfg.enable_bipolar           = true;
+    cfg.enable_recomb            = true;
+    cfg.enable_schottky_lowering = false;
+    cfg.v_start_v                = 0.0;
+    cfg.v_end_v                  = 10.6;
+    cfg.v_step_v                 = 0.025;
+    cfg.min_mesh_step_nm         = 0.2;
+    cfg.max_mesh_step_nm         = 2.0;
+    cfg.min_cells_per_layer      = 120;
+
+    sim::drift_diffusion_solver solver;
+    const auto res = solver.solve_jv_curve(st, cfg);
+    REQUIRE(res.status == sim::solver_status::converged);
+    const double j0_scale =
+        sim::constants::elementary_charge * 1.0e-7 * 1.0e26 *
+        sim::constants::thermal_voltage(295.0) / 200.0e-9;
+    REQUIRE(std::abs(res.equilibrium_state.j_total_a_m2) / j0_scale < 1.0e-14);
+    REQUIRE(res.final_state.j_conservation_err < 1.0e-5);
+
+    // Exact (Vext [V], Jext [A/m^2]) from SIMsalabim Tests/test_4/test4.dat
+    // spanning both Moving-Electrode low-V diffusion and Mott-Gurney SCLC.
+    const std::vector<std::pair<double, double>> ref_test4 = {
+        {0.095410, 238.090670},
+        {0.202359, 559.934365},
+        {0.517947, 1953.547070},
+        {1.098541, 6190.432431},
+        {2.329952, 21950.702774},
+        {4.941713, 84609.755375},
+        {8.685114, 242089.457463},
+        {10.481131, 345661.473278},
+    };
+    for (const auto &[v_ref, j_ref] : ref_test4) {
+      const double j_sim   = interp_j_a_m2(res.iv_curve, v_ref);
+      const double rel_err = std::abs(j_sim - j_ref) / j_ref;
+      REQUIRE(rel_err < 0.01); // < 1% code-to-code agreement across 3+ decades
+    }
+  }
+
+  SECTION("SIMsalabim Test 2: SCLC with Poole-Frenkel field-dependent mobility "
+          "(Murgatroyd)") {
+    sim::device_stack st{};
+    st.name                 = "SIMsalabim_Test2";
+    st.temperature_k        = 295.0;
+    st.anode_work_func_ev   = -2.0;
+    st.cathode_work_func_ev = -2.0;
+
+    sim::layer_spec l1{};
+    l1.label                          = "L1";
+    l1.role                           = sim::layer_role::eml;
+    l1.thickness_nm                   = 200.0;
+    l1.is_emitting                    = true;
+    l1.material.name                  = "L1";
+    l1.material.homo_ev               = -6.0;
+    l1.material.lumo_ev               = -2.0;
+    l1.material.mu_e_m2_vs            = 1.0e-7;
+    l1.material.mu_h_m2_vs            = 1.0e-7;
+    l1.material.pf_beta_e             = 1.0e-4;
+    l1.material.pf_beta_h             = 0.0;
+    l1.material.relative_permittivity = 22.0;
+    l1.material.dos_sites_m3          = 1.0e26;
+    l1.material.dos_sigma_ev          = 0.0;
+    l1.material.langevin_prefactor    = 1.0;
+    st.layers.push_back(l1);
+
+    sim::dd_config cfg{};
+    cfg.mobility_mode            = sim::mobility_model::poole_frenkel;
+    cfg.stats_mode               = sim::statistics_model::boltzmann;
+    cfg.mesh_mode                = sim::mesh_grading_mode::tanh_interface;
+    cfg.enable_bipolar           = true;
+    cfg.enable_recomb            = true;
+    cfg.enable_schottky_lowering = false;
+    cfg.v_start_v                = 0.0;
+    cfg.v_end_v                  = 10.6;
+    cfg.v_step_v                 = 0.025;
+    cfg.min_mesh_step_nm         = 0.2;
+    cfg.max_mesh_step_nm         = 2.0;
+    cfg.min_cells_per_layer      = 120;
+
+    sim::drift_diffusion_solver solver;
+    const auto res = solver.solve_jv_curve(st, cfg);
+    REQUIRE(res.status == sim::solver_status::converged);
+    const double j0_scale =
+        sim::constants::elementary_charge * 1.0e-7 * 1.0e26 *
+        sim::constants::thermal_voltage(295.0) / 200.0e-9;
+    REQUIRE(std::abs(res.equilibrium_state.j_total_a_m2) / j0_scale < 1.0e-14);
+    REQUIRE(res.final_state.j_conservation_err < 1.0e-5);
+
+    // Exact (Vext [V], Jext [A/m^2]) from SIMsalabim Tests/test_2/test2.dat.
+    const std::vector<std::pair<double, double>> ref_test2 = {
+        {0.095410, 257.755901},
+        {0.202359, 619.865169},
+        {0.517947, 2265.089267},
+        {1.098541, 7608.807314},
+        {2.329952, 29440.116153},
+        {4.941713, 129085.646481},
+        {8.685114, 423014.976244},
+        {10.481131, 637931.656866},
+    };
+    for (const auto &[v_ref, j_ref] : ref_test2) {
+      const double j_sim   = interp_j_a_m2(res.iv_curve, v_ref);
+      const double rel_err = std::abs(j_sim - j_ref) / j_ref;
+      REQUIRE(rel_err < 0.01); // < 1% code-to-code agreement with PF mobility
+    }
+  }
+
+  SECTION("SIMsalabim Test 3: Bipolar double-injection plasma limit "
+          "(Rosenberg-Lampert)") {
+    const double eps = 22.0 * sim::constants::vacuum_permittivity;
+    const double k_l0 =
+        (sim::constants::elementary_charge / eps) * (1.0e-7 + 1.0e-7);
+    const double eta_pre = 1.0e-20 / k_l0;
+
+    sim::device_stack st{};
+    st.name                 = "SIMsalabim_Test3";
+    st.temperature_k        = 295.0;
+    st.anode_work_func_ev   = -4.0;
+    st.cathode_work_func_ev = -3.0;
+
+    sim::layer_spec l1{};
+    l1.label                          = "L1";
+    l1.role                           = sim::layer_role::eml;
+    l1.thickness_nm                   = 200.0;
+    l1.is_emitting                    = true;
+    l1.material.name                  = "L1";
+    l1.material.homo_ev               = -4.0;
+    l1.material.lumo_ev               = -3.0;
+    l1.material.mu_e_m2_vs            = 1.0e-7;
+    l1.material.mu_h_m2_vs            = 1.0e-7;
+    l1.material.pf_beta_e             = 1.0e-4;
+    l1.material.pf_beta_h             = 0.0;
+    l1.material.relative_permittivity = 22.0;
+    l1.material.dos_sites_m3          = 1.0e26;
+    l1.material.dos_sigma_ev          = 0.0;
+    l1.material.langevin_prefactor    = eta_pre;
+    st.layers.push_back(l1);
+
+    sim::dd_config cfg{};
+    cfg.mobility_mode            = sim::mobility_model::poole_frenkel;
+    cfg.stats_mode               = sim::statistics_model::boltzmann;
+    cfg.mesh_mode                = sim::mesh_grading_mode::tanh_interface;
+    cfg.enable_bipolar           = true;
+    cfg.enable_recomb            = true;
+    cfg.enable_schottky_lowering = false;
+    cfg.v_start_v                = 0.0;
+    cfg.v_end_v                  = 10.0;
+    cfg.v_step_v                 = 0.25;
+    cfg.min_mesh_step_nm         = 0.2;
+    cfg.max_mesh_step_nm         = 2.0;
+    cfg.min_cells_per_layer      = 120;
+
+    sim::drift_diffusion_solver solver;
+    const auto res = solver.solve_jv_curve(st, cfg);
+    REQUIRE(res.status == sim::solver_status::converged);
+    REQUIRE(res.built_in_voltage_v == Approx(1.0).margin(1e-6));
+    const double j0_scale =
+        sim::constants::elementary_charge * 1.0e-7 * 1.0e26 *
+        sim::constants::thermal_voltage(295.0) / 200.0e-9;
+    REQUIRE(std::abs(res.equilibrium_state.j_total_a_m2) / j0_scale < 1.0e-14);
+    REQUIRE(res.final_state.j_conservation_err < 1.0e-4);
+
+    // SIMsalabim test3.dat at V=10 V is 1.5307e8 A/m^2 (using constant
+    // k_direct=1e-20 vs Langevin field-dependent mu_n(E)+mu_p -> ~8% lower).
+    const double j_10v = interp_j_a_m2(res.iv_curve, 10.0);
+    REQUIRE(j_10v > 1.2e8);
+    REQUIRE(j_10v < 1.7e8);
+  }
+}
+
+// ============================================================================
+// 7. OPTICAL DISPERSION, NORMAL VS HEMISPHERICAL CIE & LITERATURE VON CRITERIA
+// ============================================================================
+
+TEST_CASE("Optical dispersion tables, trapezoidal integration, normal vs "
+          "hemispherical CIE, exciplex FWHM, and literature Von criteria",
+          "[solver][tmm][dispersion][io]") {
+  const std::filesystem::path prior_path =
+      std::filesystem::path(OLED_SIM_SOURCE_DIR) / "config" /
+      "prior_materials.json";
+  sim::prior_material_library prior_lib;
+  std::string err;
+  REQUIRE(prior_lib.load_from_file(prior_path.string(), &err));
+  REQUIRE(prior_lib.dispersion_size() >= 25U);
+
+  // Verify nk_dispersion_table interpolation & scalar fallback compatibility.
+  {
+    const auto al_disp = prior_lib.lookup_dispersion("Al");
+    REQUIRE(al_disp.has_value());
+    REQUIRE(!al_disp->empty());
+    double n520 = 0.0, k520 = 0.0;
+    al_disp->evaluate(520.0, 0.85, 6.20, n520, k520);
+    REQUIRE(n520 == Approx(0.888).margin(0.01));
+    REQUIRE(k520 == Approx(6.281).margin(0.02));
+    double n380 = 0.0, k380 = 0.0, n780 = 0.0, k780 = 0.0;
+    al_disp->evaluate(380.0, 0.85, 6.20, n380, k380);
+    al_disp->evaluate(780.0, 0.85, 6.20, n780, k780);
+    REQUIRE(n780 > n380 * 4.0); // Strong visible-band metallic dispersion
+
+    sim::nk_dispersion_table empty_tbl{};
+    double nf = 0.0, kf = 0.0;
+    empty_tbl.evaluate(520.0, 1.73, 0.012, nf, kf);
+    REQUIRE(nf == Approx(1.73));
+    REQUIRE(kf == Approx(0.012));
+  }
+
+  // Verify unified PO-T2T CV scale & exciplex broadband FWHM (~85-100 nm).
+  {
+    const auto pot2t = prior_lib.lookup("PO-T2T");
+    REQUIRE(pot2t.has_value());
+    REQUIRE(pot2t->homo_ev == Approx(-6.80).margin(1e-3));
+    REQUIRE(pot2t->lumo_ev == Approx(-2.80).margin(1e-3));
+    REQUIRE(!pot2t->dispersion_nk.empty());
+
+    const auto ex_b = sim::json_literature_provider::parse_stack_string(
+        "ITO/NPB (20 nm)/TCTA (10 nm)/TCTA:PO-T2T (20 nm)/PO-T2T (45 nm)/"
+        "LiF (1 nm)/Al (100 nm)",
+        "ExciplexDispTest", prior_lib);
+    REQUIRE(!ex_b.stack.substrate_dispersion_nk.empty());
+    REQUIRE(!ex_b.stack.anode_dispersion_nk.empty());
+    REQUIRE(!ex_b.stack.cathode_dispersion_nk.empty());
+    bool found_eml = false;
+    for (const auto &l : ex_b.stack.layers) {
+      if (l.is_emitting) {
+        found_eml = true;
+        REQUIRE(l.material.fwhm_nm >= 85.0);
+        REQUIRE(l.material.fwhm_nm <= 100.0);
+        REQUIRE(!l.material.dispersion_nk.empty());
+      }
+    }
+    REQUIRE(found_eml);
+
+    // Dispersive TMM preserves exact 5-channel energy conservation and reports
+    // both normal (0 deg) and hemispherical (2*pi) CIE coordinates.
+    sim::optical_tmm_solver tmm;
+    const auto r_disp = tmm.solve(ex_b.stack);
+    REQUIRE(r_disp.success);
+    const double sum_disp = r_disp.air_mode_fraction +
+                            r_disp.substrate_fraction +
+                            r_disp.waveguide_fraction + r_disp.spp_fraction +
+                            r_disp.absorption_fraction;
+    REQUIRE(sum_disp == Approx(1.0).margin(1e-9));
+    REQUIRE(r_disp.cie_x == Approx(r_disp.cie_x_normal).margin(1e-12));
+    REQUIRE(r_disp.cie_y == Approx(r_disp.cie_y_normal).margin(1e-12));
+    REQUIRE(r_disp.cie_x_normal > 0.05);
+    REQUIRE(r_disp.cie_y_normal > 0.05);
+    REQUIRE(r_disp.cie_x_hemi > 0.05);
+    REQUIRE(r_disp.cie_y_hemi > 0.05);
+    REQUIRE(r_disp.el_spectrum_normal_norm.size() ==
+            r_disp.wavelengths_nm.size());
+  }
+
+  // Verify Von criterion parsing (luminance 1 cd/m^2 vs current 0.2 mA/cm^2)
+  // and simulator post-processing honoring dd_cfg.von_mode.
+  {
+    const std::filesystem::path tian_json =
+        std::filesystem::path(OLED_SIM_SOURCE_DIR) / ".." / ".." / "output" /
+        "workbench" / "runs" / "tian2020__抽取_001.json";
+    if (std::filesystem::is_regular_file(tian_json)) {
+      sim::json_literature_provider prov(tian_json.string(), prior_lib);
+      const auto g1 = prov.load_device("Green1");
+      REQUIRE(g1.has_value());
+      REQUIRE(g1->target.von_mode == sim::von_criterion::current_ma_cm2);
+      REQUIRE(g1->target.von_threshold == Approx(0.2).margin(1e-6));
+
+      sim::dd_config cfg_lum{};
+      cfg_lum.v_end_v             = 5.0;
+      cfg_lum.von_mode            = sim::von_criterion::luminance_cd_m2;
+      cfg_lum.von_luminance_cd_m2 = 1.0;
+
+      sim::dd_config cfg_curr = cfg_lum;
+      sim::apply_target_von_criterion(cfg_curr, g1->target);
+      REQUIRE(cfg_curr.von_mode == sim::von_criterion::current_ma_cm2);
+      REQUIRE(cfg_curr.von_current_ma_cm2 == Approx(0.2).margin(1e-6));
+
+      sim::oled_simulator engine;
+      const auto r_lum  = engine.run_full_simulation(g1->stack, cfg_lum);
+      const auto r_curr = engine.run_full_simulation(g1->stack, cfg_curr);
+      REQUIRE(r_lum.success);
+      REQUIRE(r_curr.success);
+      // At ~30-50 cd/A, 0.2 mA/cm^2 corresponds to ~60-100 cd/m^2 > 1 cd/m^2.
+      REQUIRE(r_curr.von_v > r_lum.von_v);
     }
   }
 }

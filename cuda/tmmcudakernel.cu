@@ -333,17 +333,66 @@ __global__ void fill_double_kernel(double *dst, size_t count, double value) {
   }
 }
 
-// 2D GPU TMM Kernel: blockIdx.x = wavelength index, threadIdx.x = u quadrature
-// lane. Processes the 4 optical regions in 4 separate uniform loops to
-// eliminate intra-warp branch divergence, followed by warp-shuffle
-// __shfl_down_sync reduction.
-__global__ void tmm_2d_4region_kernel(
+__device__ double eval_cps_normal_air_dev(
     int num_layers, const double *thickness_nm, const double *n_real,
     const double *k_imag, int emit_idx, int num_z_pts, const double *z_fracs,
-    const double *z_weights, double horiz_ratio, double n_sub, double u_max,
-    int num_lambda, const double *lambda_nm, int num_u_air, int num_u_sub,
-    int num_u_wg, int num_u_spp, double *out_purcell, double *out_air,
-    double *out_sub, double *out_wg, double *out_spp, double *out_abs) {
+    const double *z_weights, double horiz_ratio, double k0, double n_sub) {
+  if (horiz_ratio <= 0.0) {
+    return 0.0;
+  }
+  const d_cplx n_e = {n_real[emit_idx], k_imag[emit_idx]};
+  const double ne  = fmax(n_e.re, 1.0);
+  const d_cplx kz  = safe_kz(n_e, 0.0);
+  const double kzr = fmax(kz.re, 1.0e-12);
+  const double d_e = thickness_nm[emit_idx];
+
+  d_cplx rm_s{}, tm_s{}, rp_s{}, tp_s{};
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, -1, k0,
+                    0.0, false, rm_s, tm_s);
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, emit_idx, +1, k0,
+                    0.0, false, rp_s, tp_s);
+
+  const double rs_ga = (n_sub - 1.0) / (n_sub + 1.0);
+  const double r_ga  = rs_ga * rs_ga;
+  d_cplx r_ss{}, t_ss{};
+  half_stack_rt_dev(num_layers, thickness_nm, n_real, k_imag, 0, +1, k0, 0.0,
+                    false, r_ss, t_ss);
+  const double rss     = fmin(0.999999, fmax(0.0, c_norm(r_ss)));
+  const double t_eff_s = (1.0 - r_ga) / fmax(1.0 - r_ga * rss, 1.0e-9);
+
+  double acc_norm = 0.0;
+  for (int dz_i = 0; dz_i < num_z_pts; ++dz_i) {
+    const double zm    = z_fracs[dz_i] * d_e;
+    const double zp    = (1.0 - z_fracs[dz_i]) * d_e;
+    const double w     = z_weights[dz_i];
+    const d_cplx ph_m  = c_exp({-k0 * kz.im * zm, k0 * kz.re * zm});
+    const d_cplx ph_p  = c_exp({-k0 * kz.im * zp, k0 * kz.re * zp});
+    const d_cplx am_s  = c_mul(rm_s, c_mul(ph_m, ph_m));
+    const d_cplx ap_s  = c_mul(rp_s, c_mul(ph_p, ph_p));
+    const d_cplx one   = {1.0, 0.0};
+    const d_cplx den_s = c_sub(one, c_mul(am_s, ap_s));
+    const d_cplx eo_s =
+        c_div(c_mul(c_mul(tm_s, ph_m), c_add(one, ap_s)), den_s);
+    acc_norm += w * c_norm(eo_s);
+  }
+  const double p_pref = n_sub / kzr;
+  return fmax(0.0, (horiz_ratio * 0.75 * p_pref * t_eff_s * acc_norm) /
+                       (ne * ne));
+}
+
+// 2D GPU TMM Kernel: blockIdx.x = wavelength index, threadIdx.x = u quadrature
+// lane. Supports both constant-nk (nk_stride == 0) and wavelength-dispersive
+// (nk_stride == num_layers) optical stacks in strict IEEE-754 FP64, processing
+// all 4 optical regions in separate warp-uniform loops with __shfl_down_sync
+// reduction, plus optional 0-deg normal air radiance output.
+__global__ void tmm_2d_4region_kernel(
+    int num_layers, const double *thickness_nm, const double *n_real,
+    const double *k_imag, int nk_stride, int emit_idx, int num_z_pts,
+    const double *z_fracs, const double *z_weights, double horiz_ratio,
+    double n_sub_scalar, double u_max, int num_lambda, const double *lambda_nm,
+    int num_u_air, int num_u_sub, int num_u_wg, int num_u_spp,
+    double *out_purcell, double *out_air, double *out_sub, double *out_wg,
+    double *out_spp, double *out_abs, double *out_air_normal) {
   const int lam_idx = blockIdx.x;
   if (lam_idx >= num_lambda) {
     return;
@@ -355,11 +404,12 @@ __global__ void tmm_2d_4region_kernel(
   __shared__ double sh_zf[k_max_dipoles];
   __shared__ double sh_zw[k_max_dipoles];
 
-  const int tid = threadIdx.x;
+  const int tid       = threadIdx.x;
+  const int nk_offset = lam_idx * nk_stride;
   if (tid < num_layers) {
     sh_th[tid] = thickness_nm[tid];
-    sh_nr[tid] = n_real[tid];
-    sh_ki[tid] = k_imag[tid];
+    sh_nr[tid] = n_real[nk_offset + tid];
+    sh_ki[tid] = k_imag[nk_offset + tid];
   }
   if (tid < num_z_pts) {
     sh_zf[tid] = z_fracs[tid];
@@ -367,9 +417,17 @@ __global__ void tmm_2d_4region_kernel(
   }
   __syncthreads();
 
-  const double lam       = lambda_nm[lam_idx];
-  const double k0        = 6.283185307179586476925286766559 / lam;
-  const double ne        = fmax(sh_nr[emit_idx], 1.0);
+  const double lam   = lambda_nm[lam_idx];
+  const double k0    = 6.283185307179586476925286766559 / lam;
+  const double n_sub = (nk_stride > 0) ? fmax(sh_nr[0], 1.0) : n_sub_scalar;
+  const double ne    = fmax(sh_nr[emit_idx], 1.0);
+
+  if (tid == 0 && out_air_normal != nullptr) {
+    out_air_normal[lam_idx] =
+        eval_cps_normal_air_dev(num_layers, sh_th, sh_nr, sh_ki, emit_idx,
+                                num_z_pts, sh_zf, sh_zw, horiz_ratio, k0,
+                                n_sub);
+  }
 
   const double theta_air = asin(fmin(1.0, fmax(0.0, 1.0 / ne)));
   const double theta_sub = asin(fmin(1.0, fmax(0.0, n_sub / ne)));
@@ -909,16 +967,20 @@ int oled_sim_cuda_stream_sync(void *stream) {
 
 int oled_sim_cuda_tmm_available(void) { return oled_sim_cuda_mem_available(); }
 
-int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
-                               const double *n_real, const double *k_imag,
-                               int emit_layer_idx, int num_z_pts,
-                               const double *z_fracs, const double *z_weights,
-                               double horiz_ratio, double n_sub, double u_max,
-                               int num_lambda, const double *lambda_nm,
-                               int num_u_air, int num_u_sub, int num_u_wg,
-                               int num_u_spp, double *out_purcell,
-                               double *out_air, double *out_sub, double *out_wg,
-                               double *out_spp, double *out_abs) {
+// Shared host launch helper for constant-nk (nk_stride == 0) and dispersive
+// (nk_stride == num_layers) GPU Optical TMM spectra using 1 coalesced pinned
+// H2D + 1 coalesced pinned D2H DMA on a pooled non-blocking CUDA stream.
+static int launch_tmm_spectrum_impl(int num_layers, const double *thickness_nm,
+                             const double *n_real, const double *k_imag,
+                             int nk_stride, int emit_layer_idx, int num_z_pts,
+                             const double *z_fracs, const double *z_weights,
+                             double horiz_ratio, double n_sub, double u_max,
+                             int num_lambda, const double *lambda_nm,
+                             int num_u_air, int num_u_sub, int num_u_wg,
+                             int num_u_spp, double *out_purcell,
+                             double *out_air, double *out_sub, double *out_wg,
+                             double *out_spp, double *out_abs,
+                             double *out_air_normal) {
   if (num_layers <= 2 || num_layers > k_max_opt_layers || emit_layer_idx <= 0 ||
       emit_layer_idx >= num_layers - 1 || num_z_pts <= 0 ||
       num_z_pts > k_max_dipoles || num_lambda <= 0 || num_u_air <= 0 ||
@@ -936,14 +998,16 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
   const size_t nl       = static_cast<size_t>(num_layers);
   const size_t nz       = static_cast<size_t>(num_z_pts);
   const size_t nw       = static_cast<size_t>(num_lambda);
-  const size_t in_cnt   = 3U * nl + 2U * nz + nw;
-  const size_t out_cnt  = 6U * nw;
+  const size_t nk_cnt   = (nk_stride > 0) ? (nw * nl) : nl;
+  const bool want_norm  = (out_air_normal != nullptr);
+  const size_t in_cnt   = nl + 2U * nk_cnt + 2U * nz + nw;
+  const size_t out_cnt  = (want_norm ? 7U : 6U) * nw;
   const size_t in_b     = in_cnt * sizeof(double);
   const size_t out_b    = out_cnt * sizeof(double);
   const size_t tot      = (in_cnt + out_cnt) * sizeof(double);
 
-  size_t alloc_bytes    = 0;
-  double *d_arena       = nullptr;
+  size_t alloc_bytes        = 0;
+  double *d_arena           = nullptr;
   size_t pinned_alloc_bytes = 0;
   double *h_staging         = nullptr;
   try {
@@ -998,45 +1062,47 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
     }
   };
 
-  double *d_th    = d_arena;
-  double *d_nr    = d_th + nl;
-  double *d_ki    = d_nr + nl;
-  double *d_zf    = d_ki + nl;
-  double *d_zw    = d_zf + nz;
-  double *d_lam   = d_zw + nz;
-  double *d_out   = d_arena + in_cnt;
-  double *d_pur   = d_out;
-  double *d_air   = d_pur + nw;
-  double *d_sub   = d_air + nw;
-  double *d_wg    = d_sub + nw;
-  double *d_spp   = d_wg + nw;
-  double *d_abs   = d_spp + nw;
+  double *d_th   = d_arena;
+  double *d_nr   = d_th + nl;
+  double *d_ki   = d_nr + nk_cnt;
+  double *d_zf   = d_ki + nk_cnt;
+  double *d_zw   = d_zf + nz;
+  double *d_lam  = d_zw + nz;
+  double *d_out  = d_arena + in_cnt;
+  double *d_pur  = d_out;
+  double *d_air  = d_pur + nw;
+  double *d_sub  = d_air + nw;
+  double *d_wg   = d_sub + nw;
+  double *d_spp  = d_wg + nw;
+  double *d_abs  = d_spp + nw;
+  double *d_norm = want_norm ? (d_abs + nw) : nullptr;
 
-  const size_t lb = nl * sizeof(double);
-  const size_t zb = nz * sizeof(double);
-  const size_t wb = nw * sizeof(double);
+  const size_t lb  = nl * sizeof(double);
+  const size_t nkb = nk_cnt * sizeof(double);
+  const size_t zb  = nz * sizeof(double);
+  const size_t wb  = nw * sizeof(double);
 
   // Coalesce all 6 inputs into 1 contiguous pinned host buffer -> 1 H2D DMA.
   double *h_in  = h_staging;
   double *h_out = h_staging + in_cnt;
   memcpy(h_in, thickness_nm, lb);
-  memcpy(h_in + nl, n_real, lb);
-  memcpy(h_in + 2U * nl, k_imag, lb);
-  memcpy(h_in + 3U * nl, z_fracs, zb);
-  memcpy(h_in + 3U * nl + nz, z_weights, zb);
-  memcpy(h_in + 3U * nl + 2U * nz, lambda_nm, wb);
+  memcpy(h_in + nl, n_real, nkb);
+  memcpy(h_in + nl + nk_cnt, k_imag, nkb);
+  memcpy(h_in + nl + 2U * nk_cnt, z_fracs, zb);
+  memcpy(h_in + nl + 2U * nk_cnt + nz, z_weights, zb);
+  memcpy(h_in + nl + 2U * nk_cnt + 2U * nz, lambda_nm, wb);
 
   SIM_CUDA_CHECK(
       cudaMemcpyAsync(d_arena, h_in, in_b, cudaMemcpyHostToDevice, stream), -2);
 
   tmm_2d_4region_kernel<<<num_lambda, k_tmm_block_size, 0, stream>>>(
-      num_layers, d_th, d_nr, d_ki, emit_layer_idx, num_z_pts, d_zf, d_zw,
-      horiz_ratio, n_sub, u_max, num_lambda, d_lam, num_u_air, num_u_sub,
-      num_u_wg, num_u_spp, d_pur, d_air, d_sub, d_wg, d_spp, d_abs);
+      num_layers, d_th, d_nr, d_ki, nk_stride, emit_layer_idx, num_z_pts, d_zf,
+      d_zw, horiz_ratio, n_sub, u_max, num_lambda, d_lam, num_u_air, num_u_sub,
+      num_u_wg, num_u_spp, d_pur, d_air, d_sub, d_wg, d_spp, d_abs, d_norm);
 
   SIM_CUDA_CHECK(cudaGetLastError(), -3);
 
-  // Coalesce all 6 outputs into 1 contiguous pinned D2H DMA.
+  // Coalesce all outputs into 1 contiguous pinned D2H DMA.
   SIM_CUDA_CHECK(
       cudaMemcpyAsync(h_out, d_out, out_b, cudaMemcpyDeviceToHost, stream), -3);
   if (cudaStreamSynchronize(stream) != cudaSuccess) {
@@ -1062,9 +1128,44 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
   memcpy(out_wg, h_out + 3U * nw, wb);
   memcpy(out_spp, h_out + 4U * nw, wb);
   memcpy(out_abs, h_out + 5U * nw, wb);
+  if (want_norm) {
+    memcpy(out_air_normal, h_out + 6U * nw, wb);
+  }
 
   cleanup();
   return 0;
+}
+
+int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
+                               const double *n_real, const double *k_imag,
+                               int emit_layer_idx, int num_z_pts,
+                               const double *z_fracs, const double *z_weights,
+                               double horiz_ratio, double n_sub, double u_max,
+                               int num_lambda, const double *lambda_nm,
+                               int num_u_air, int num_u_sub, int num_u_wg,
+                               int num_u_spp, double *out_purcell,
+                               double *out_air, double *out_sub, double *out_wg,
+                               double *out_spp, double *out_abs) {
+  return launch_tmm_spectrum_impl(
+      num_layers, thickness_nm, n_real, k_imag, 0, emit_layer_idx, num_z_pts,
+      z_fracs, z_weights, horiz_ratio, n_sub, u_max, num_lambda, lambda_nm,
+      num_u_air, num_u_sub, num_u_wg, num_u_spp, out_purcell, out_air, out_sub,
+      out_wg, out_spp, out_abs, nullptr);
+}
+
+int oled_sim_cuda_tmm_spectrum_dispersive(
+    int num_layers, const double *thickness_nm, const double *n_real_wl,
+    const double *k_imag_wl, int emit_layer_idx, int num_z_pts,
+    const double *z_fracs, const double *z_weights, double horiz_ratio,
+    double u_max, int num_lambda, const double *lambda_nm, int num_u_air,
+    int num_u_sub, int num_u_wg, int num_u_spp, double *out_purcell,
+    double *out_air, double *out_sub, double *out_wg, double *out_spp,
+    double *out_abs, double *out_air_normal) {
+  return launch_tmm_spectrum_impl(
+      num_layers, thickness_nm, n_real_wl, k_imag_wl, num_layers,
+      emit_layer_idx, num_z_pts, z_fracs, z_weights, horiz_ratio, 1.0, u_max,
+      num_lambda, lambda_nm, num_u_air, num_u_sub, num_u_wg, num_u_spp,
+      out_purcell, out_air, out_sub, out_wg, out_spp, out_abs, out_air_normal);
 }
 
 // ---- Coalesced SoA Batched 3x3 Block-Thomas GPU Entry ----

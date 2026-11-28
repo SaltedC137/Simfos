@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "base/constants.hpp"
+
 namespace sim::io {
 namespace {
 
@@ -249,6 +251,33 @@ bool is_non_emitting_role(layer_role r) noexcept {
          r == layer_role::cathode;
 }
 
+// Effective-medium blend of two optional dispersion tables. Returns an empty
+// table when neither component carries dispersion data (100% scalar fallback).
+nk_dispersion_table blend_dispersion_tables(const material_params &a,
+                                            const material_params &b,
+                                            double weight_a) {
+  if (a.dispersion_nk.empty() && b.dispersion_nk.empty()) {
+    return {};
+  }
+  const auto &grid = !a.dispersion_nk.empty() ? a.dispersion_nk.wavelengths_nm
+                                              : b.dispersion_nk.wavelengths_nm;
+  nk_dispersion_table out{};
+  out.wavelengths_nm = grid;
+  out.n.resize(grid.size());
+  out.k.resize(grid.size());
+  const double wb = 1.0 - weight_a;
+  for (std::size_t i = 0; i < grid.size(); ++i) {
+    double na = 0.0, ka = 0.0, nb = 0.0, kb = 0.0;
+    a.dispersion_nk.evaluate(grid[i], a.refractive_index_n,
+                             a.extinction_coeff_k, na, ka);
+    b.dispersion_nk.evaluate(grid[i], b.refractive_index_n,
+                             b.extinction_coeff_k, nb, kb);
+    out.n[i] = weight_a * na + wb * nb;
+    out.k[i] = weight_a * ka + wb * kb;
+  }
+  return out;
+}
+
 } // namespace
 
 assembled_device_bundle parse_device_stack(
@@ -256,8 +285,13 @@ assembled_device_bundle parse_device_stack(
     const prior_material_library &prior_lib,
     const std::unordered_map<std::string, material_params> &lit_materials) {
   assembled_device_bundle bundle{};
-  bundle.stack.name                     = device_label;
-  bundle.target.device_label            = device_label;
+  bundle.stack.name          = device_label;
+  bundle.target.device_label = device_label;
+  if (auto sub_disp = prior_lib.lookup_dispersion("N-BK7")) {
+    bundle.stack.substrate_dispersion_nk = std::move(*sub_disp);
+  } else if (auto sub_disp = prior_lib.lookup_dispersion("glass")) {
+    bundle.stack.substrate_dispersion_nk = std::move(*sub_disp);
+  }
 
   const std::string norm_stack          = normalize_unicode_chem(stack_str);
   const std::vector<std::string> tokens = split_stack_tokens(norm_stack);
@@ -298,6 +332,11 @@ assembled_device_bundle parse_device_stack(
   auto find_mat =
       [&](const std::string &name) -> std::optional<material_params> {
     if (auto lit = find_lit_exact(name)) {
+      if (lit->dispersion_nk.empty()) {
+        if (auto disp = prior_lib.lookup_dispersion(name)) {
+          lit->dispersion_nk = std::move(*disp);
+        }
+      }
       return lit;
     }
     return prior_lib.lookup(name);
@@ -320,12 +359,18 @@ assembled_device_bundle parse_device_stack(
         if (auto p = prior_lib.lookup(anode->canonical_name)) {
           bundle.stack.anode_work_func_ev =
               (p->work_function_ev != 0.0) ? p->work_function_ev : p->homo_ev;
-          bundle.stack.anode_n = p->refractive_index_n;
-          bundle.stack.anode_k = p->extinction_coeff_k;
+          bundle.stack.anode_n             = p->refractive_index_n;
+          bundle.stack.anode_k             = p->extinction_coeff_k;
+          bundle.stack.anode_dispersion_nk = p->dispersion_nk;
         } else {
           bundle.stack.anode_work_func_ev = anode->work_function_ev;
           bundle.stack.anode_n            = anode->n;
           bundle.stack.anode_k            = anode->k;
+        }
+        if (bundle.stack.anode_dispersion_nk.empty()) {
+          if (auto disp = prior_lib.lookup_dispersion(anode->canonical_name)) {
+            bundle.stack.anode_dispersion_nk = std::move(*disp);
+          }
         }
         if (thick_opt.has_value()) {
           bundle.stack.anode_thickness_nm = *thick_opt;
@@ -346,14 +391,20 @@ assembled_device_bundle parse_device_stack(
             bundle.stack.cathode_work_func_ev =
                 (p->work_function_ev != 0.0) ? p->work_function_ev : p->homo_ev;
           }
-          bundle.stack.cathode_n = p->refractive_index_n;
-          bundle.stack.cathode_k = p->extinction_coeff_k;
+          bundle.stack.cathode_n             = p->refractive_index_n;
+          bundle.stack.cathode_k             = p->extinction_coeff_k;
+          bundle.stack.cathode_dispersion_nk = p->dispersion_nk;
         } else {
           if (!has_eil_modifier) {
             bundle.stack.cathode_work_func_ev = cath->work_function_ev;
           }
           bundle.stack.cathode_n = cath->n;
           bundle.stack.cathode_k = cath->k;
+        }
+        if (bundle.stack.cathode_dispersion_nk.empty()) {
+          if (auto disp = prior_lib.lookup_dispersion(cath->canonical_name)) {
+            bundle.stack.cathode_dispersion_nk = std::move(*disp);
+          }
         }
         if (thick_opt.has_value()) {
           bundle.stack.cathode_thickness_nm = *thick_opt;
@@ -514,13 +565,15 @@ assembled_device_bundle parse_device_stack(
             eff.role                          = layer_role::etl;
             eff.doping_net_m3                 = +5.0e22;
             eff.provenance                    = "n_doped_etl";
-            bundle.stack.cathode_work_func_ev = eff.lumo_ev - 0.05;
+            // Flat-band Fermi offset consistent with N_D = 5e22 m^-3 in a
+            // Gaussian DOS (sigma ~ 0.08 eV) without over-filling contact sites.
+            bundle.stack.cathode_work_func_ev = eff.lumo_ev - 0.15;
             has_eil_modifier                  = true;
           } else {
             eff.role                        = layer_role::htl;
             eff.doping_net_m3               = -5.0e22;
             eff.provenance                  = "p_doped_htl";
-            bundle.stack.anode_work_func_ev = eff.homo_ev + 0.05;
+            bundle.stack.anode_work_func_ev = eff.homo_ev + 0.15;
           }
           if (!host_m.has_value()) {
             bundle.imputed_fields.push_back(mat_name + ":host_default");
@@ -616,12 +669,27 @@ assembled_device_bundle parse_device_stack(
                                                acceptor_m.relative_permittivity);
             eff.refractive_index_n    = 0.5 * (donor_m.refractive_index_n +
                                             acceptor_m.refractive_index_n);
-            eff.langevin_prefactor    = 0.20;
-            eff.delta_est_ev          = 0.03;
-            eff.emitter_kind          = emitter_type::tadf;
-            const double e_ex =
-                std::clamp((eff.lumo_ev - eff.homo_ev) + 0.05, 1.85, 2.95);
-            eff.lambda_em_nm = 1239.841984 / e_ex;
+            eff.extinction_coeff_k    = 0.5 * (donor_m.extinction_coeff_k +
+                                            acceptor_m.extinction_coeff_k);
+            eff.dispersion_nk =
+                blend_dispersion_tables(donor_m, acceptor_m, 0.5);
+            eff.langevin_prefactor = 0.20;
+            eff.delta_est_ev       = 0.03;
+            eff.emitter_kind       = emitter_type::tadf;
+            // Charge-transfer exciplex emission is intrinsically broadband
+            // (~85-100 nm FWHM); literature FWHM overrides when available.
+            eff.fwhm_nm = 92.0;
+            // Weller / solid-state exciplex emission energy:
+            //   E_ex = (E_LUMO,acceptor - E_HOMO,donor) - E_Coulomb
+            //   E_Coulomb = q / (4*pi*eps_0*eps_r*r_CT), r_CT ~ 0.90 nm.
+            constexpr double k_r_ct_m = 0.90 * constants::nm_to_m;
+            const double e_coulomb_ev =
+                constants::elementary_charge /
+                (4.0 * constants::pi * constants::vacuum_permittivity *
+                 std::max(eff.relative_permittivity, 1.0) * k_r_ct_m);
+            const double e_ex = std::clamp(
+                (eff.lumo_ev - eff.homo_ev) - e_coulomb_ev, 1.75, 2.95);
+            eff.lambda_em_nm = constants::hc_over_q_nm_ev / e_ex;
             eff.t1_ev        = std::min(donor_m.t1_ev, acceptor_m.t1_ev);
           }
         } else if (m0) {
@@ -821,7 +889,9 @@ assembled_device_bundle parse_device_stack(
   }
 
   // Integer Charge Transfer (ICT) Fermi-level pinning at active electrical
-  // boundaries (ignoring optical_only layers).
+  // boundaries (Braun, Salaneck & Fahlman, Adv. Mater. 21, 1450, 2009:
+  // polaronic ICT pinning sits ~0.15 eV inside the transport gap rather than
+  // flooding Gaussian DOS tails at 0.05 eV).
   const layer_spec *first_active = nullptr;
   const layer_spec *last_active  = nullptr;
   for (const auto &l : bundle.stack.layers) {
@@ -833,13 +903,16 @@ assembled_device_bundle parse_device_stack(
     }
   }
   if (first_active != nullptr && last_active != nullptr) {
+    constexpr double k_ict_pin_ev = 0.15;
     if (bundle.stack.anode_work_func_ev <
-        first_active->material.homo_ev + 0.05) {
-      bundle.stack.anode_work_func_ev = first_active->material.homo_ev + 0.05;
+        first_active->material.homo_ev + k_ict_pin_ev) {
+      bundle.stack.anode_work_func_ev =
+          first_active->material.homo_ev + k_ict_pin_ev;
     }
     if (bundle.stack.cathode_work_func_ev >
-        last_active->material.lumo_ev - 0.05) {
-      bundle.stack.cathode_work_func_ev = last_active->material.lumo_ev - 0.05;
+        last_active->material.lumo_ev - k_ict_pin_ev) {
+      bundle.stack.cathode_work_func_ev =
+          last_active->material.lumo_ev - k_ict_pin_ev;
     }
   }
 

@@ -102,13 +102,17 @@ double compute_loss(const simulation_result &sim_res,
     if (von_eff <= 0.0) {
       // Smooth large penalty when device failed to turn on within [0, v_end]
       // instead of silently dropping Von from the loss (P0-13).
-      double l_max = 0.0;
+      double metric_max = 0.0;
+      const bool by_curr = (dd_cfg.von_mode == von_criterion::current_ma_cm2);
       for (const auto &pt : sim_res.electrical.iv_curve) {
-        l_max = std::max(l_max, pt.luminance_cd_m2);
+        metric_max = std::max(
+            metric_max, by_curr ? pt.j_total_ma_cm2 : pt.luminance_cd_m2);
       }
-      const double shortfall = std::max(
-          0.0, std::log10(std::max(dd_cfg.von_luminance_cd_m2, 1.0e-6) /
-                          std::max(l_max, 1.0e-12)));
+      const double thresh =
+          by_curr ? dd_cfg.von_current_ma_cm2 : dd_cfg.von_luminance_cd_m2;
+      const double shortfall =
+          std::max(0.0, std::log10(std::max(thresh, 1.0e-6) /
+                                   std::max(metric_max, 1.0e-12)));
       von_eff = std::max(dd_cfg.v_end_v, target.von_exp_v) + 1.0 + shortfall;
     }
     const double rel = (von_eff - target.von_exp_v) / target.von_exp_v;
@@ -269,12 +273,17 @@ inversion_result parameter_inverter::invert(
 
   auto is_cancelled = [&]() noexcept -> bool { return dd_cfg.is_cancelled(); };
 
-  tmm_config eval_tmm = tmm_cfg;
-  if (eval_tmm.cancel_flag == nullptr && dd_cfg.cancel_flag != nullptr) {
-    eval_tmm.cancel_flag = dd_cfg.cancel_flag;
+  dd_config eval_dd = dd_cfg;
+  if (target.von_exp_v > 0.0) {
+    apply_target_von_criterion(eval_dd, target);
   }
-  if (!eval_tmm.cancel_flag_owner && dd_cfg.cancel_flag_owner) {
-    eval_tmm.cancel_flag_owner = dd_cfg.cancel_flag_owner;
+
+  tmm_config eval_tmm = tmm_cfg;
+  if (eval_tmm.cancel_flag == nullptr && eval_dd.cancel_flag != nullptr) {
+    eval_tmm.cancel_flag = eval_dd.cancel_flag;
+  }
+  if (!eval_tmm.cancel_flag_owner && eval_dd.cancel_flag_owner) {
+    eval_tmm.cancel_flag_owner = eval_dd.cancel_flag_owner;
   }
 
   auto evaluate_logit = [&](const param_vec &u_cand) -> double {
@@ -287,8 +296,8 @@ inversion_result parameter_inverter::invert(
     apply_params(p, eml_idx, st, ep);
     total_evals.fetch_add(1, std::memory_order_relaxed);
     const simulation_result res =
-        sim_engine.run_full_simulation(st, dd_cfg, eval_tmm, ep);
-    return compute_loss(res, target, dd_cfg, p, x0, lo, hi,
+        sim_engine.run_full_simulation(st, eval_dd, eval_tmm, ep);
+    return compute_loss(res, target, eval_dd, p, x0, lo, hi,
                         inv_cfg.map_prior_reg);
   };
 
@@ -315,8 +324,8 @@ inversion_result parameter_inverter::invert(
         std::chrono::duration<double, std::milli>(t_end - t_start).count();
     return out;
   }
-  init_sim = sim_engine.run_full_simulation(init_st, dd_cfg, eval_tmm, init_ep);
-  out.initial_loss = compute_loss(init_sim, target, dd_cfg, x0, x0, lo, hi,
+  init_sim = sim_engine.run_full_simulation(init_st, eval_dd, eval_tmm, init_ep);
+  out.initial_loss = compute_loss(init_sim, target, eval_dd, x0, x0, lo, hi,
                                   inv_cfg.map_prior_reg);
 
   // Generate deterministic space-filling multi-start seeds via Halton sequence
@@ -507,8 +516,8 @@ inversion_result parameter_inverter::invert(
     cal_st.layers[static_cast<std::size_t>(eml_idx)].material.provenance =
         "m6_inverted_calibration";
 
-    final_sim = sim_engine.run_full_simulation(cal_st, dd_cfg, tmm_cfg, cal_ep);
-    final_loss = compute_loss(final_sim, target, dd_cfg, best_x, x0, lo, hi,
+    final_sim = sim_engine.run_full_simulation(cal_st, eval_dd, eval_tmm, cal_ep);
+    final_loss = compute_loss(final_sim, target, eval_dd, best_x, x0, lo, hi,
                               inv_cfg.map_prior_reg);
     chosen_x   = best_x;
   }

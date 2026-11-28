@@ -93,6 +93,7 @@ struct parsed_obs {
   double value = 0.0;
   std::string unit;
   std::string conditions;
+  std::string evidence;
 };
 
 std::optional<parsed_obs> pick_preferred_observation(const json *obs_array) {
@@ -113,7 +114,8 @@ std::optional<parsed_obs> pick_preferred_observation(const json *obs_array) {
       continue;
     }
     parsed_obs obs{*num, safe_get_string(item, "unit"),
-                   safe_get_string(item, "conditions")};
+                   safe_get_string(item, "conditions"),
+                   safe_get_string(item, "evidence")};
     if (!fallback.has_value()) {
       fallback = obs;
     }
@@ -192,7 +194,8 @@ std::optional<double> normalize_fwhm_nm(const parsed_obs &obs,
       }
       return std::nullopt;
     }
-    return (de_ev * (*lambda_em_nm) * (*lambda_em_nm)) / 1239.841984;
+    return (de_ev * (*lambda_em_nm) * (*lambda_em_nm)) /
+           constants::hc_over_q_nm_ev;
   }
   if (obs.value <= 0.0) {
     return std::nullopt;
@@ -580,6 +583,61 @@ json_literature_provider::load_device(const std::string &device_label) const {
       if (auto obs =
               pick_preferred_observation(find_array_field(dev, "Von"))) {
         bundle.target.von_exp_v = obs->value;
+        // Parse literature turn-on criterion from conditions (falling back to
+        // evidence), distinguishing luminance [cd/m^2] from current density
+        // [mA/cm^2] (e.g., "voltage at 0.2 mA cm-2" in Tian 2020).
+        auto parse_von_criterion = [&](const std::string &txt) -> bool {
+          if (txt.empty()) {
+            return false;
+          }
+          const std::string norm = io::normalize_unicode_chem(txt);
+          static const std::regex k_von_curr_re(
+              R"((\d+(?:\.\d+)?)\s*(m|u|\xC2\xB5|\xCE\xBC)?a\s*(?:/|\s*)\s*(c?m)\s*\^?\s*-?\s*2)",
+              std::regex::icase);
+          static const std::regex k_von_lum_re(
+              R"((\d+(?:\.\d+)?)\s*(?:cd\s*(?:/|\s*|\xC2\xB7|\*)\s*m\s*\^?\s*-?\s*2|nits?\b))",
+              std::regex::icase);
+          std::smatch m;
+          if (std::regex_search(norm, m, k_von_curr_re)) {
+            if (auto val = io::try_parse_double(m[1].str());
+                val.has_value() && *val > 0.0) {
+              const std::string pfx  = io::to_lower_ascii(m[2].str());
+              const std::string area = io::to_lower_ascii(m[3].str());
+              double ma_cm2          = *val;
+              if (area == "cm") {
+                if (pfx == "u" || pfx == "\xC2\xB5" || pfx == "\xCE\xBC") {
+                  ma_cm2 = (*val) * 1.0e-3;
+                } else if (pfx.empty()) {
+                  ma_cm2 = (*val) * 1.0e3;
+                }
+              } else { // A/m^2, mA/m^2, uA/m^2
+                if (pfx == "m") {
+                  ma_cm2 = (*val) * 1.0e-4;
+                } else if (pfx == "u" || pfx == "\xC2\xB5" ||
+                           pfx == "\xCE\xBC") {
+                  ma_cm2 = (*val) * 1.0e-7;
+                } else {
+                  ma_cm2 = (*val) * constants::a_m2_to_ma_cm2;
+                }
+              }
+              bundle.target.von_mode      = von_criterion::current_ma_cm2;
+              bundle.target.von_threshold = ma_cm2;
+              return true;
+            }
+          }
+          if (std::regex_search(norm, m, k_von_lum_re)) {
+            if (auto val = io::try_parse_double(m[1].str());
+                val.has_value() && *val > 0.0) {
+              bundle.target.von_mode      = von_criterion::luminance_cd_m2;
+              bundle.target.von_threshold = *val;
+              return true;
+            }
+          }
+          return false;
+        };
+        if (!parse_von_criterion(obs->conditions)) {
+          (void)parse_von_criterion(obs->evidence);
+        }
       }
 
       if (const json *eqe_arr = find_array_field(dev, "EQE")) {

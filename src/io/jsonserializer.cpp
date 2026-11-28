@@ -19,10 +19,13 @@ std::string to_json_string(const device_stack &stack, int indent) {
   j["anode_n"]              = stack.anode_n;
   j["anode_k"]              = stack.anode_k;
   j["anode_thickness_nm"]   = stack.anode_thickness_nm;
-  j["cathode_n"]            = stack.cathode_n;
-  j["cathode_k"]            = stack.cathode_k;
-  j["cathode_thickness_nm"] = stack.cathode_thickness_nm;
-  j["layers"]               = json::array();
+  j["cathode_n"]               = stack.cathode_n;
+  j["cathode_k"]               = stack.cathode_k;
+  j["cathode_thickness_nm"]    = stack.cathode_thickness_nm;
+  j["has_substrate_dispersion"] = !stack.substrate_dispersion_nk.empty();
+  j["has_anode_dispersion"]     = !stack.anode_dispersion_nk.empty();
+  j["has_cathode_dispersion"]   = !stack.cathode_dispersion_nk.empty();
+  j["layers"]                   = json::array();
   for (const auto &l : stack.layers) {
     j["layers"].push_back({
         {"label", l.label},
@@ -46,6 +49,7 @@ std::string to_json_string(const device_stack &stack, int indent) {
         {"langevin_prefactor", l.material.langevin_prefactor},
         {"refractive_index_n", l.material.refractive_index_n},
         {"extinction_coeff_k", l.material.extinction_coeff_k},
+        {"has_dispersion_nk", !l.material.dispersion_nk.empty()},
         {"dipole_horizontal_ratio", l.material.dipole_horizontal_ratio},
         {"plqy", l.material.plqy},
         {"lambda_em_nm", l.material.lambda_em_nm},
@@ -66,6 +70,10 @@ std::string to_json_string(const simulation_result &res, int indent) {
   j["von_v"]           = res.von_v;
   j["cie_x"]           = res.cie_x;
   j["cie_y"]           = res.cie_y;
+  j["cie_x_normal"]    = res.cie_x_normal;
+  j["cie_y_normal"]    = res.cie_y_normal;
+  j["cie_x_hemi"]      = res.cie_x_hemi;
+  j["cie_y_hemi"]      = res.cie_y_hemi;
 
   j["electrical"]      = {
       {"status", static_cast<int>(res.electrical.status)},
@@ -105,6 +113,10 @@ std::string to_json_string(const simulation_result &res, int indent) {
       {"mean_photon_energy_ev", res.optical.mean_photon_energy_ev},
       {"cie_x", res.optical.cie_x},
       {"cie_y", res.optical.cie_y},
+      {"cie_x_normal", res.optical.cie_x_normal},
+      {"cie_y_normal", res.optical.cie_y_normal},
+      {"cie_x_hemi", res.optical.cie_x_hemi},
+      {"cie_y_hemi", res.optical.cie_y_hemi},
       {"elapsed_ms", res.optical.elapsed_ms},
   };
 

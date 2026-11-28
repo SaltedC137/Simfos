@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -202,7 +203,19 @@ bool prior_material_library::load_from_file(const std::string &json_path,
   }
   std::stringstream ss;
   ss << ifs.rdbuf();
-  return load_from_json_string(ss.str(), err_out);
+  if (!load_from_json_string(ss.str(), err_out)) {
+    return false;
+  }
+
+  // Automatically attach sibling optical_dispersion.json when present alongside
+  // prior_materials.json (preserving 100% backward compatibility when absent).
+  std::error_code ec;
+  const std::filesystem::path disp_path =
+      std::filesystem::path(json_path).parent_path() / "optical_dispersion.json";
+  if (std::filesystem::is_regular_file(disp_path, ec)) {
+    (void)load_dispersion_from_file(disp_path.string(), nullptr);
+  }
+  return true;
 }
 
 bool prior_material_library::load_from_json_string(const std::string &json_text,
@@ -218,6 +231,41 @@ bool prior_material_library::load_from_json_string(const std::string &json_text,
     }
     materials_.clear();
     name_index_.clear();
+
+    auto parse_inline_dispersion =
+        [](const json &obj) -> nk_dispersion_table {
+      nk_dispersion_table tbl{};
+      if (!obj.is_object() || !obj.contains("wavelengths_nm") ||
+          !obj.contains("n") || !obj.contains("k")) {
+        return tbl;
+      }
+      if (!obj["wavelengths_nm"].is_array() || !obj["n"].is_array() ||
+          !obj["k"].is_array()) {
+        return tbl;
+      }
+      const auto &ws = obj["wavelengths_nm"];
+      const auto &ns = obj["n"];
+      const auto &ks = obj["k"];
+      if (ws.size() < 2U || ns.size() != ws.size() || ks.size() != ws.size()) {
+        return tbl;
+      }
+      tbl.wavelengths_nm.reserve(ws.size());
+      tbl.n.reserve(ws.size());
+      tbl.k.reserve(ws.size());
+      for (std::size_t i = 0; i < ws.size(); ++i) {
+        if (!ws[i].is_number() || !ns[i].is_number() || !ks[i].is_number()) {
+          return nk_dispersion_table{};
+        }
+        const double w = ws[i].get<double>();
+        if (i > 0U && w <= tbl.wavelengths_nm.back()) {
+          return nk_dispersion_table{};
+        }
+        tbl.wavelengths_nm.push_back(w);
+        tbl.n.push_back(std::max(ns[i].get<double>(), 1.0e-4));
+        tbl.k.push_back(std::max(ks[i].get<double>(), 0.0));
+      }
+      return tbl;
+    };
 
     for (const auto &entry : doc["materials"]) {
       material_params mat{};
@@ -239,6 +287,9 @@ bool prior_material_library::load_from_json_string(const std::string &json_text,
       mat.dos_sigma_ev          = entry.value("dos_sigma_ev", 0.08);
       mat.refractive_index_n    = entry.value("refractive_index_n", 1.75);
       mat.extinction_coeff_k    = entry.value("extinction_coeff_k", 0.0);
+      if (entry.contains("dispersion_nk")) {
+        mat.dispersion_nk = parse_inline_dispersion(entry["dispersion_nk"]);
+      }
       mat.dipole_horizontal_ratio =
           entry.value("dipole_horizontal_ratio", 0.67);
       mat.plqy              = entry.value("plqy", 0.80);
@@ -261,12 +312,167 @@ bool prior_material_library::load_from_json_string(const std::string &json_text,
         }
       }
     }
+    if (!dispersions_.empty()) {
+      attach_dispersions_to_materials();
+    }
     return true;
   } catch (const std::exception &exc) {
     if (err_out != nullptr) {
       *err_out = exc.what();
     }
     return false;
+  }
+}
+
+bool prior_material_library::load_dispersion_from_file(
+    const std::string &json_path, std::string *err_out) {
+  std::ifstream ifs(json_path);
+  if (!ifs.is_open()) {
+    if (err_out != nullptr) {
+      *err_out = "Unable to open optical dispersion file: " + json_path;
+    }
+    return false;
+  }
+  std::stringstream ss;
+  ss << ifs.rdbuf();
+  return load_dispersion_from_json_string(ss.str(), err_out);
+}
+
+bool prior_material_library::load_dispersion_from_json_string(
+    const std::string &json_text, std::string *err_out) {
+  using json = nlohmann::json;
+  try {
+    const json doc = json::parse(json_text);
+    if (!doc.contains("materials") || !doc["materials"].is_array()) {
+      if (err_out != nullptr) {
+        *err_out = "Optical dispersion JSON missing 'materials' array";
+      }
+      return false;
+    }
+
+    std::vector<double> global_wl;
+    if (doc.contains("wavelengths_nm") && doc["wavelengths_nm"].is_array()) {
+      global_wl.reserve(doc["wavelengths_nm"].size());
+      for (const auto &v : doc["wavelengths_nm"]) {
+        if (!v.is_number()) {
+          if (err_out != nullptr) {
+            *err_out = "Non-numeric entry in dispersion 'wavelengths_nm'";
+          }
+          return false;
+        }
+        const double w = v.get<double>();
+        if (!global_wl.empty() && w <= global_wl.back()) {
+          if (err_out != nullptr) {
+            *err_out = "Dispersion 'wavelengths_nm' must be strictly ascending";
+          }
+          return false;
+        }
+        global_wl.push_back(w);
+      }
+    }
+
+    dispersions_.clear();
+    dispersion_index_.clear();
+
+    for (const auto &entry : doc["materials"]) {
+      if (!entry.is_object()) {
+        continue;
+      }
+      const std::string name = entry.value("name", "");
+      if (name.empty() || !entry.contains("n") || !entry["n"].is_array() ||
+          !entry.contains("k") || !entry["k"].is_array()) {
+        continue;
+      }
+
+      std::vector<double> wl = global_wl;
+      if (entry.contains("wavelengths_nm") &&
+          entry["wavelengths_nm"].is_array()) {
+        wl.clear();
+        wl.reserve(entry["wavelengths_nm"].size());
+        bool valid_wl = true;
+        for (const auto &v : entry["wavelengths_nm"]) {
+          if (!v.is_number()) {
+            valid_wl = false;
+            break;
+          }
+          const double w = v.get<double>();
+          if (!wl.empty() && w <= wl.back()) {
+            valid_wl = false;
+            break;
+          }
+          wl.push_back(w);
+        }
+        if (!valid_wl) {
+          continue;
+        }
+      }
+
+      const auto &n_arr = entry["n"];
+      const auto &k_arr = entry["k"];
+      if (wl.size() < 2U || n_arr.size() != wl.size() ||
+          k_arr.size() != wl.size()) {
+        continue;
+      }
+
+      nk_dispersion_table tbl{};
+      tbl.wavelengths_nm = std::move(wl);
+      tbl.n.reserve(n_arr.size());
+      tbl.k.reserve(k_arr.size());
+      bool valid = true;
+      for (std::size_t i = 0; i < n_arr.size(); ++i) {
+        if (!n_arr[i].is_number() || !k_arr[i].is_number()) {
+          valid = false;
+          break;
+        }
+        tbl.n.push_back(std::max(n_arr[i].get<double>(), 1.0e-4));
+        tbl.k.push_back(std::max(k_arr[i].get<double>(), 0.0));
+      }
+      if (!valid) {
+        continue;
+      }
+
+      const std::size_t idx = dispersions_.size();
+      dispersions_.push_back(std::move(tbl));
+      dispersion_index_[normalize_key(name)] = idx;
+      if (entry.contains("aliases") && entry["aliases"].is_array()) {
+        for (const auto &al : entry["aliases"]) {
+          if (al.is_string()) {
+            dispersion_index_[normalize_key(al.get<std::string>())] = idx;
+          }
+        }
+      }
+    }
+
+    attach_dispersions_to_materials();
+    return true;
+  } catch (const std::exception &exc) {
+    if (err_out != nullptr) {
+      *err_out = exc.what();
+    }
+    return false;
+  }
+}
+
+void prior_material_library::attach_dispersions_to_materials() {
+  for (std::size_t i = 0; i < materials_.size(); ++i) {
+    auto &mat = materials_[i];
+    if (!mat.dispersion_nk.empty()) {
+      continue;
+    }
+    const auto it = dispersion_index_.find(normalize_key(mat.name));
+    if (it != dispersion_index_.end()) {
+      mat.dispersion_nk = dispersions_[it->second];
+      continue;
+    }
+    for (const auto &kv : name_index_) {
+      if (kv.second == i) {
+        const auto dit = dispersion_index_.find(kv.first);
+        if (dit != dispersion_index_.end()) {
+          mat.dispersion_nk = dispersions_[dit->second];
+          break;
+        }
+      }
+    }
   }
 }
 
@@ -278,6 +484,16 @@ prior_material_library::lookup(const std::string &raw_name) const {
     return std::nullopt;
   }
   return materials_[it->second];
+}
+
+std::optional<nk_dispersion_table>
+prior_material_library::lookup_dispersion(const std::string &raw_name) const {
+  const std::string key = normalize_key(raw_name);
+  const auto it         = dispersion_index_.find(key);
+  if (it == dispersion_index_.end()) {
+    return std::nullopt;
+  }
+  return dispersions_[it->second];
 }
 
 } // namespace sim

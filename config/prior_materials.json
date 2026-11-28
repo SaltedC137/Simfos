@@ -14,9 +14,9 @@
       "relative_permittivity": 3.8,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.0,
-      "refractive_index_n": 1.85,
-      "extinction_coeff_k": 0.008,
-      "source": "Prior baseline (typical sputtered ITO @ 520 nm)"
+      "refractive_index_n": 1.893,
+      "extinction_coeff_k": 0.0036,
+      "source": "Konig et al., ACS Nano 8, 6182 (2014) @ 520 nm"
     },
     {
       "name": "Al",
@@ -30,9 +30,9 @@
       "relative_permittivity": 1.0,
       "dos_sites_m3": 1.0e28,
       "dos_sigma_ev": 0.0,
-      "refractive_index_n": 0.85,
-      "extinction_coeff_k": 6.20,
-      "source": "Rakic et al., Appl. Opt. 37, 5271 (1998) @ 520 nm"
+      "refractive_index_n": 0.888,
+      "extinction_coeff_k": 6.281,
+      "source": "Rakic, Appl. Opt. 34, 4755 (1995) @ 520 nm"
     },
     {
       "name": "Ag",
@@ -46,8 +46,8 @@
       "relative_permittivity": 1.0,
       "dos_sites_m3": 1.0e28,
       "dos_sigma_ev": 0.0,
-      "refractive_index_n": 0.13,
-      "extinction_coeff_k": 3.10,
+      "refractive_index_n": 0.050,
+      "extinction_coeff_k": 3.316,
       "source": "Johnson & Christy, Phys. Rev. B 6, 4370 (1972) @ 520 nm"
     },
     {
@@ -62,8 +62,8 @@
       "relative_permittivity": 1.0,
       "dos_sites_m3": 1.0e28,
       "dos_sigma_ev": 0.0,
-      "refractive_index_n": 0.62,
-      "extinction_coeff_k": 2.08,
+      "refractive_index_n": 0.635,
+      "extinction_coeff_k": 2.072,
       "source": "Johnson & Christy, Phys. Rev. B 6, 4370 (1972) @ 520 nm"
     },
     {
@@ -176,9 +176,9 @@
       "relative_permittivity": 3.5,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.08,
-      "refractive_index_n": 1.88,
-      "extinction_coeff_k": 0.005,
-      "source": "Standard OLED HIL reference (charge generation / p-type contact modifier)"
+      "refractive_index_n": 1.870,
+      "extinction_coeff_k": 0.0,
+      "source": "Standard OLED HIL reference + Aulika et al. (2025) @ 520 nm"
     },
     {
       "name": "PEDOT:PSS",
@@ -192,9 +192,9 @@
       "relative_permittivity": 3.5,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.06,
-      "refractive_index_n": 1.52,
-      "extinction_coeff_k": 0.005,
-      "source": "Standard polymer HIL baseline"
+      "refractive_index_n": 1.520,
+      "extinction_coeff_k": 0.0059,
+      "source": "Standard polymer HIL baseline + Chen et al. (2015) @ 520 nm"
     },
     {
       "name": "MoO3",
@@ -208,9 +208,9 @@
       "relative_permittivity": 4.0,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.06,
-      "refractive_index_n": 2.05,
-      "extinction_coeff_k": 0.005,
-      "source": "Kroger et al., Appl. Phys. Lett. 95, 123301 (2009) (deep-LUMO n-type HIL)"
+      "refractive_index_n": 1.866,
+      "extinction_coeff_k": 0.0054,
+      "source": "Kroger et al. (2009) + Stelling et al. (2017) @ 520 nm"
     },
     {
       "name": "F4-TCNQ",
@@ -235,16 +235,16 @@
       "homo_ev": -5.50,
       "lumo_ev": -2.00,
       "t1_ev": 2.87,
-      "mu_h_cm2_vs": 1.0e-2,
+      "mu_h_cm2_vs": 2.8e-3,
       "mu_e_cm2_vs": 1.0e-8,
       "pf_beta_h": 1.8e-4,
       "pf_beta_e": 2.5e-4,
       "relative_permittivity": 3.1,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.07,
-      "refractive_index_n": 1.68,
+      "refractive_index_n": 1.687,
       "extinction_coeff_k": 0.0,
-      "source": "Borsenberger et al., J. Chem. Phys. (TAPC high hole mobility HTL)"
+      "source": "Borsenberger et al. (zero-field mu0 from TOF @ 5e5 V/cm) + Aulika et al. (2025)"
     },
     {
       "name": "NPB",
@@ -253,16 +253,16 @@
       "homo_ev": -5.40,
       "lumo_ev": -2.30,
       "t1_ev": 2.30,
-      "mu_h_cm2_vs": 5.0e-4,
+      "mu_h_cm2_vs": 1.0e-4,
       "mu_e_cm2_vs": 1.0e-7,
       "pf_beta_h": 2.2e-4,
       "pf_beta_e": 2.5e-4,
       "relative_permittivity": 3.2,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.085,
-      "refractive_index_n": 1.78,
+      "refractive_index_n": 1.850,
       "extinction_coeff_k": 0.0,
-      "source": "Tse et al., Appl. Phys. Lett. (NPB TOF mobility)"
+      "source": "Tse et al. (zero-field mu0 from TOF @ 5e5 V/cm) + Aulika et al. (2025)"
     },
     {
       "name": "TPD",
@@ -271,16 +271,16 @@
       "homo_ev": -5.50,
       "lumo_ev": -2.30,
       "t1_ev": 2.34,
-      "mu_h_cm2_vs": 1.0e-3,
+      "mu_h_cm2_vs": 2.4e-4,
       "mu_e_cm2_vs": 1.0e-7,
       "pf_beta_h": 2.0e-4,
       "pf_beta_e": 2.5e-4,
       "relative_permittivity": 3.1,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.075,
-      "refractive_index_n": 1.75,
+      "refractive_index_n": 1.766,
       "extinction_coeff_k": 0.0,
-      "source": "Stolka et al., Phys. Rev. B (TPD hole transport baseline)"
+      "source": "Stolka et al. (zero-field mu0 from TOF @ 5e5 V/cm) + Aulika et al. (2025)"
     },
     {
       "name": "TCTA",
@@ -289,25 +289,25 @@
       "homo_ev": -5.70,
       "lumo_ev": -2.40,
       "t1_ev": 2.85,
-      "mu_h_cm2_vs": 3.0e-4,
+      "mu_h_cm2_vs": 6.3e-5,
       "mu_e_cm2_vs": 1.0e-7,
       "pf_beta_h": 2.2e-4,
       "pf_beta_e": 2.5e-4,
       "relative_permittivity": 3.2,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.08,
-      "refractive_index_n": 1.75,
+      "refractive_index_n": 1.873,
       "extinction_coeff_k": 0.0,
-      "source": "Kang et al., Appl. Phys. Lett. (TCTA HTL/EBL)"
+      "source": "Kang et al. (zero-field mu0 from TOF @ 5e5 V/cm) + Aulika et al. (2025)"
     },
     {
       "name": "TSBPA",
       "aliases": ["4,4'-(diphenylsilanediyl)bis(N,N-diphenylaniline)"],
       "role": "htl",
-      "homo_ev": -5.85,
-      "lumo_ev": -2.20,
+      "homo_ev": -5.60,
+      "lumo_ev": -2.10,
       "t1_ev": 2.88,
-      "mu_h_cm2_vs": 5.0e-4,
+      "mu_h_cm2_vs": 1.2e-4,
       "mu_e_cm2_vs": 1.0e-7,
       "pf_beta_h": 2.0e-4,
       "pf_beta_e": 2.5e-4,
@@ -316,16 +316,16 @@
       "dos_sigma_ev": 0.08,
       "refractive_index_n": 1.72,
       "extinction_coeff_k": 0.0,
-      "source": "Chapran et al., ACS Appl. Mater. Interfaces 11, 13460 (2019)"
+      "source": "Unified CV/OLED diarylamine scale (zero-field mu0)"
     },
     {
       "name": "TCBPA",
       "aliases": ["4,4'-(cyclohexane-1,1-diyl)bis(N,N-diphenylaniline)"],
       "role": "htl",
-      "homo_ev": -5.75,
-      "lumo_ev": -2.15,
+      "homo_ev": -5.55,
+      "lumo_ev": -2.10,
       "t1_ev": 2.85,
-      "mu_h_cm2_vs": 5.0e-4,
+      "mu_h_cm2_vs": 1.2e-4,
       "mu_e_cm2_vs": 1.0e-7,
       "pf_beta_h": 2.0e-4,
       "pf_beta_e": 2.5e-4,
@@ -334,16 +334,16 @@
       "dos_sigma_ev": 0.08,
       "refractive_index_n": 1.72,
       "extinction_coeff_k": 0.0,
-      "source": "Chapran et al., ACS Appl. Mater. Interfaces 11, 13460 (2019)"
+      "source": "Unified CV/OLED diarylamine scale (zero-field mu0)"
     },
     {
       "name": "DNTPD",
       "aliases": ["N,N'-diphenyl-N,N'-bis-[4-(phenyl-m-tolyl-amino)-phenyl]-biphenyl-4,4'-diamine"],
       "role": "htl",
-      "homo_ev": -5.35,
+      "homo_ev": -5.20,
       "lumo_ev": -2.15,
       "t1_ev": 2.35,
-      "mu_h_cm2_vs": 8.0e-4,
+      "mu_h_cm2_vs": 1.8e-4,
       "mu_e_cm2_vs": 1.0e-7,
       "pf_beta_h": 2.1e-4,
       "pf_beta_e": 2.5e-4,
@@ -352,7 +352,7 @@
       "dos_sigma_ev": 0.085,
       "refractive_index_n": 1.76,
       "extinction_coeff_k": 0.0,
-      "source": "Chapran et al., ACS Appl. Mater. Interfaces 11, 13460 (2019)"
+      "source": "Unified CV/OLED starburst amine scale (zero-field mu0)"
     },
     {
       "name": "CBP",
@@ -361,16 +361,16 @@
       "homo_ev": -6.00,
       "lumo_ev": -2.60,
       "t1_ev": 2.56,
-      "mu_h_cm2_vs": 2.0e-3,
-      "mu_e_cm2_vs": 3.0e-4,
+      "mu_h_cm2_vs": 4.2e-4,
+      "mu_e_cm2_vs": 5.1e-5,
       "pf_beta_h": 2.2e-4,
       "pf_beta_e": 2.5e-4,
       "relative_permittivity": 3.2,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.09,
-      "refractive_index_n": 1.78,
+      "refractive_index_n": 1.839,
       "extinction_coeff_k": 0.0,
-      "source": "Matsusue et al. (bipolar CBP host)"
+      "source": "Matsusue et al. (zero-field mu0 from TOF @ 5e5 V/cm) + Aulika et al. (2025)"
     },
     {
       "name": "mCP",
@@ -379,16 +379,16 @@
       "homo_ev": -6.10,
       "lumo_ev": -2.40,
       "t1_ev": 2.90,
-      "mu_h_cm2_vs": 4.0e-4,
-      "mu_e_cm2_vs": 4.0e-5,
+      "mu_h_cm2_vs": 7.3e-5,
+      "mu_e_cm2_vs": 6.4e-6,
       "pf_beta_h": 2.4e-4,
       "pf_beta_e": 2.6e-4,
       "relative_permittivity": 3.1,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.09,
-      "refractive_index_n": 1.72,
+      "refractive_index_n": 1.752,
       "extinction_coeff_k": 0.0,
-      "source": "High-T1 host baseline"
+      "source": "High-T1 host baseline (zero-field mu0) + Aulika et al. (2025)"
     },
     {
       "name": "CzSi",
@@ -397,16 +397,16 @@
       "homo_ev": -6.00,
       "lumo_ev": -2.50,
       "t1_ev": 3.02,
-      "mu_h_cm2_vs": 1.5e-4,
-      "mu_e_cm2_vs": 1.0e-5,
+      "mu_h_cm2_vs": 3.0e-5,
+      "mu_e_cm2_vs": 1.7e-6,
       "pf_beta_h": 2.3e-4,
       "pf_beta_e": 2.5e-4,
       "relative_permittivity": 3.1,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.085,
-      "refractive_index_n": 1.70,
+      "refractive_index_n": 1.701,
       "extinction_coeff_k": 0.0,
-      "source": "Chapran et al., ACS Appl. Mater. Interfaces (2019)"
+      "source": "Unified CV/OLED carbazole host (zero-field mu0) + Aulika et al. (2025)"
     },
     {
       "name": "mCPPO1",
@@ -415,8 +415,8 @@
       "homo_ev": -6.00,
       "lumo_ev": -2.50,
       "t1_ev": 3.00,
-      "mu_h_cm2_vs": 1.0e-4,
-      "mu_e_cm2_vs": 5.0e-5,
+      "mu_h_cm2_vs": 2.0e-5,
+      "mu_e_cm2_vs": 8.5e-6,
       "pf_beta_h": 2.3e-4,
       "pf_beta_e": 2.5e-4,
       "relative_permittivity": 3.2,
@@ -424,25 +424,25 @@
       "dos_sigma_ev": 0.085,
       "refractive_index_n": 1.73,
       "extinction_coeff_k": 0.0,
-      "source": "Chapran et al. (2019)"
+      "source": "Unified CV/OLED carbazole-PO host (zero-field mu0)"
     },
     {
       "name": "PO-T2T",
       "aliases": ["POT2T", "2,4,6-tris[3-(diphenylphosphinyl)phenyl]-1,3,5-triazine"],
       "role": "etl",
-      "homo_ev": -7.50,
-      "lumo_ev": -3.50,
+      "homo_ev": -6.80,
+      "lumo_ev": -2.80,
       "t1_ev": 2.99,
       "mu_h_cm2_vs": 1.0e-7,
-      "mu_e_cm2_vs": 1.7e-3,
+      "mu_e_cm2_vs": 4.4e-4,
       "pf_beta_h": 2.5e-4,
       "pf_beta_e": 1.9e-4,
       "relative_permittivity": 3.3,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.08,
-      "refractive_index_n": 1.76,
+      "refractive_index_n": 1.740,
       "extinction_coeff_k": 0.0,
-      "source": "Hung et al., J. Mater. Chem. C (PO-T2T high electron mobility ETL/acceptor)"
+      "source": "Hung et al., J. Mater. Chem. C 2, 1185 (2014) (unified CV/optical-gap -6.8/-2.8 eV & zero-field mu0 from TOF @ 5e5 V/cm) + Aulika et al. (2025)"
     },
     {
       "name": "TPBi",
@@ -452,15 +452,15 @@
       "lumo_ev": -2.70,
       "t1_ev": 2.74,
       "mu_h_cm2_vs": 1.0e-7,
-      "mu_e_cm2_vs": 3.3e-5,
+      "mu_e_cm2_vs": 6.0e-6,
       "pf_beta_h": 2.5e-4,
       "pf_beta_e": 2.4e-4,
       "relative_permittivity": 3.2,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.085,
-      "refractive_index_n": 1.74,
+      "refractive_index_n": 1.772,
       "extinction_coeff_k": 0.0,
-      "source": "Hung et al., Appl. Phys. Lett. (TPBi ETL)"
+      "source": "Hung et al. (zero-field mu0 from TOF @ 5e5 V/cm) + Aulika et al. (2025)"
     },
     {
       "name": "Bphen",
@@ -470,15 +470,15 @@
       "lumo_ev": -3.00,
       "t1_ev": 2.50,
       "mu_h_cm2_vs": 1.0e-7,
-      "mu_e_cm2_vs": 5.0e-4,
+      "mu_e_cm2_vs": 1.2e-4,
       "pf_beta_h": 2.5e-4,
       "pf_beta_e": 2.0e-4,
       "relative_permittivity": 3.2,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.08,
-      "refractive_index_n": 1.76,
+      "refractive_index_n": 1.750,
       "extinction_coeff_k": 0.0,
-      "source": "Naka et al., Appl. Phys. Lett. (Bphen ETL)"
+      "source": "Naka et al. (zero-field mu0 from TOF @ 5e5 V/cm) + Aulika et al. (2025)"
     },
     {
       "name": "Liq",
@@ -508,9 +508,9 @@
       "relative_permittivity": 9.0,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.05,
-      "refractive_index_n": 1.39,
+      "refractive_index_n": 1.394,
       "extinction_coeff_k": 0.0,
-      "source": "Hung et al., Appl. Phys. Lett. 70, 152 (1997) (LiF/Al tunneling EIL)"
+      "source": "Hung et al. (1997) + Li (1976) @ 520 nm"
     },
     {
       "name": "LiH",
@@ -619,14 +619,16 @@
       "t1_ev": 2.75,
       "lambda_em_nm": 370.0,
       "fwhm_nm": 45.0,
-      "mu_h_cm2_vs": 3.0e-4,
-      "mu_e_cm2_vs": 2.0e-5,
+      "mu_h_cm2_vs": 6.0e-5,
+      "mu_e_cm2_vs": 4.0e-6,
+      "pf_beta_h": 2.2e-4,
+      "pf_beta_e": 2.4e-4,
       "relative_permittivity": 3.2,
       "dos_sites_m3": 1.0e27,
       "dos_sigma_ev": 0.08,
       "refractive_index_n": 1.75,
       "extinction_coeff_k": 0.0,
-      "source": "Tian et al. (2020) UPS/Table 1 + imputed baseline mobility"
+      "source": "Tian et al. (2020) UPS/Table 1 + zero-field baseline mobility"
     }
   ]
 }

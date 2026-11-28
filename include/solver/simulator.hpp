@@ -23,6 +23,20 @@ int oled_sim_cuda_tmm_spectrum(int num_layers, const double *thickness_nm,
                                int num_u_spp, double *out_purcell,
                                double *out_air, double *out_sub, double *out_wg,
                                double *out_spp, double *out_abs);
+
+// Dispersive 2D-parallel (lambda, u) CUDA Optical TMM kernel accepting
+// per-wavelength complex refractive indices n_real_wl[lam * num_layers + l],
+// k_imag_wl[lam * num_layers + l] (layer 0 = substrate, last layer = air),
+// and also outputting normal-incidence (0 deg, u = 0) air power spectrum
+// out_air_normal[lam] (optional, may be NULL).
+int oled_sim_cuda_tmm_spectrum_dispersive(
+    int num_layers, const double *thickness_nm, const double *n_real_wl,
+    const double *k_imag_wl, int emit_layer_idx, int num_z_pts,
+    const double *z_fracs, const double *z_weights, double horiz_ratio,
+    double u_max, int num_lambda, const double *lambda_nm, int num_u_air,
+    int num_u_sub, int num_u_wg, int num_u_spp, double *out_purcell,
+    double *out_air, double *out_sub, double *out_wg, double *out_spp,
+    double *out_abs, double *out_air_normal);
 }
 
 namespace sim {

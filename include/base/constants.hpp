@@ -17,6 +17,8 @@ inline constexpr double pi                  = std::numbers::pi;
 inline constexpr double cm2_to_m2           = 1.0e-4; // cm^2 -> m^2
 inline constexpr double nm_to_m             = 1.0e-9; // nm -> m
 inline constexpr double a_m2_to_ma_cm2      = 0.1;    // A/m^2 -> mA/cm^2
+inline constexpr double hc_over_q_nm_ev =
+    (planck_constant * speed_of_light) / (elementary_charge * nm_to_m);
 inline constexpr double default_temperature = 300.0;  // [K]
 inline constexpr double log_theta_min       = -220.0;
 inline constexpr double log_theta_max       = -1.0e-7;

@@ -189,6 +189,7 @@ int main(int argc, char **argv) {
 
     sim::dd_config dd_cfg{};
     dd_cfg.v_end_v = v_end;
+    sim::apply_target_von_criterion(dd_cfg, bundle->target);
     sim::tmm_config tmm_cfg{};
     tmm_cfg.use_gpu_if_avail = use_gpu;
 

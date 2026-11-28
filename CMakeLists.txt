@@ -303,7 +303,7 @@ if(BUILD_OLED_SIM_CLI)
 endif()
 install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(FILES osim.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
-install(FILES config/prior_materials.json
+install(FILES config/prior_materials.json config/optical_dispersion.json
     DESTINATION "${CMAKE_INSTALL_DATADIR}/oled_simulator"
 )
 

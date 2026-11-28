@@ -75,6 +75,17 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .value("cancelled", sim::solver_status::cancelled)
       .value("invalid_input", sim::solver_status::invalid_input);
 
+  py::enum_<sim::von_criterion>(m, "von_criterion")
+      .value("luminance_cd_m2", sim::von_criterion::luminance_cd_m2)
+      .value("current_ma_cm2", sim::von_criterion::current_ma_cm2);
+
+  py::class_<sim::nk_dispersion_table>(m, "nk_dispersion_table")
+      .def(py::init<>())
+      .def_readwrite("wavelengths_nm", &sim::nk_dispersion_table::wavelengths_nm)
+      .def_readwrite("n", &sim::nk_dispersion_table::n)
+      .def_readwrite("k", &sim::nk_dispersion_table::k)
+      .def("empty", &sim::nk_dispersion_table::empty);
+
   py::class_<sim::base::cancel_token>(m, "cancel_token")
       .def(py::init<>())
       .def("request_cancel", &sim::base::cancel_token::request_cancel)
@@ -107,6 +118,7 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
                      &sim::material_params::refractive_index_n)
       .def_readwrite("extinction_coeff_k",
                      &sim::material_params::extinction_coeff_k)
+      .def_readwrite("dispersion_nk", &sim::material_params::dispersion_nk)
       .def_readwrite("dipole_horizontal_ratio",
                      &sim::material_params::dipole_horizontal_ratio)
       .def_readwrite("plqy", &sim::material_params::plqy)
@@ -142,6 +154,12 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def_readwrite("cathode_k", &sim::device_stack::cathode_k)
       .def_readwrite("cathode_thickness_nm",
                      &sim::device_stack::cathode_thickness_nm)
+      .def_readwrite("substrate_dispersion_nk",
+                     &sim::device_stack::substrate_dispersion_nk)
+      .def_readwrite("anode_dispersion_nk",
+                     &sim::device_stack::anode_dispersion_nk)
+      .def_readwrite("cathode_dispersion_nk",
+                     &sim::device_stack::cathode_dispersion_nk)
       .def_readwrite("layers", &sim::device_stack::layers);
 
   py::class_<sim::dd_config>(m, "dd_config")
@@ -165,8 +183,10 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def_readwrite("v_end_v", &sim::dd_config::v_end_v)
       .def_readwrite("v_step_v", &sim::dd_config::v_step_v)
       .def_readwrite("min_v_step_v", &sim::dd_config::min_v_step_v)
+      .def_readwrite("von_mode", &sim::dd_config::von_mode)
       .def_readwrite("von_luminance_cd_m2",
                      &sim::dd_config::von_luminance_cd_m2)
+      .def_readwrite("von_current_ma_cm2", &sim::dd_config::von_current_ma_cm2)
       .def(
           "attach_cancel_token",
           [](sim::dd_config &cfg, sim::base::cancel_token &tok) {
@@ -227,6 +247,8 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
       .def(py::init<>())
       .def_readwrite("device_label", &sim::experimental_target::device_label)
       .def_readwrite("von_exp_v", &sim::experimental_target::von_exp_v)
+      .def_readwrite("von_mode", &sim::experimental_target::von_mode)
+      .def_readwrite("von_threshold", &sim::experimental_target::von_threshold)
       .def_readwrite("eqe_max_exp_pct",
                      &sim::experimental_target::eqe_max_exp_pct)
       .def_readwrite("eqe_1000_exp_pct",
@@ -264,7 +286,16 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
              }
              return self.size();
            })
-      .def("size", &sim::prior_material_library::size);
+      .def("load_dispersion_from_file",
+           [](sim::prior_material_library &self, const std::string &p) {
+             std::string err;
+             if (!self.load_dispersion_from_file(p, &err)) {
+               throw std::runtime_error(err);
+             }
+             return self.dispersion_size();
+           })
+      .def("size", &sim::prior_material_library::size)
+      .def("dispersion_size", &sim::prior_material_library::dispersion_size);
 
   py::class_<sim::oled_simulator>(m, "oled_simulator")
       .def(py::init<>())
@@ -305,6 +336,10 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
             d["von_v"]           = res.von_v;
             d["cie_x"]           = res.cie_x;
             d["cie_y"]           = res.cie_y;
+            d["cie_x_normal"]    = res.cie_x_normal;
+            d["cie_y_normal"]    = res.cie_y_normal;
+            d["cie_x_hemi"]      = res.cie_x_hemi;
+            d["cie_y_hemi"]      = res.cie_y_hemi;
             d["z_nm"]            = vector_to_numpy_zerocopy(
                 std::move(res.electrical.final_state.z_nm));
             d["potential_v"] = vector_to_numpy_zerocopy(
@@ -383,6 +418,7 @@ PYBIND11_MODULE(oled_simulator_cpp, m) {
         }
         sim::dd_config dd_cfg{};
         dd_cfg.v_end_v = v_end;
+        sim::apply_target_von_criterion(dd_cfg, bundle->target);
         sim::oled_simulator engine;
         if (invert) {
           sim::inversion_config inv_cfg{};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -53,6 +54,58 @@ enum class solver_status : std::uint8_t {
   invalid_input  = 4
 };
 
+enum class von_criterion : std::uint8_t {
+  luminance_cd_m2 = 0, // Luminance crossing L(V) == threshold [cd/m^2]
+  current_ma_cm2  = 1  // Current density crossing J(V) == threshold [mA/cm^2]
+};
+
+// MFEM TableCoefficient-style tabulated complex refractive index n(lambda),
+// k(lambda). When empty, optical TMM falls back seamlessly to scalar (n, k).
+struct nk_dispersion_table {
+  std::vector<double> wavelengths_nm; // Strictly ascending [nm]
+  std::vector<double> n;              // Real refractive index n(lambda)
+  std::vector<double> k;              // Extinction coefficient k(lambda) >= 0
+
+  [[nodiscard]] bool empty() const noexcept {
+    return wavelengths_nm.size() < 2U || n.size() != wavelengths_nm.size() ||
+           k.size() != wavelengths_nm.size();
+  }
+
+  void evaluate(double lambda_nm, double n_fallback, double k_fallback,
+                double &n_out, double &k_out) const noexcept {
+    if (empty()) {
+      n_out = n_fallback;
+      k_out = k_fallback;
+      return;
+    }
+    if (lambda_nm <= wavelengths_nm.front()) {
+      n_out = n.front();
+      k_out = k.front();
+      return;
+    }
+    if (lambda_nm >= wavelengths_nm.back()) {
+      n_out = n.back();
+      k_out = k.back();
+      return;
+    }
+    const auto it = std::lower_bound(wavelengths_nm.begin(),
+                                     wavelengths_nm.end(), lambda_nm);
+    const std::size_t hi =
+        static_cast<std::size_t>(it - wavelengths_nm.begin());
+    if (hi == 0U) {
+      n_out = n.front();
+      k_out = k.front();
+      return;
+    }
+    const std::size_t lo = hi - 1U;
+    const double dlam    = wavelengths_nm[hi] - wavelengths_nm[lo];
+    const double t =
+        (dlam > 0.0) ? ((lambda_nm - wavelengths_nm[lo]) / dlam) : 0.0;
+    n_out = n[lo] * (1.0 - t) + n[hi] * t;
+    k_out = k[lo] * (1.0 - t) + k[hi] * t;
+  }
+};
+
 struct material_params {
   std::string name;
   layer_role role           = layer_role::unknown;
@@ -85,6 +138,7 @@ struct material_params {
   // Optical properties (constant effective values; wavelength table optional).
   double refractive_index_n      = 1.75;
   double extinction_coeff_k      = 0.0;
+  nk_dispersion_table dispersion_nk;
   double dipole_horizontal_ratio = 0.67; // 2/3 isotropic, >0.67 horizontal
 
   // Emitter photophysical properties (relevant for EML).
@@ -120,6 +174,9 @@ struct device_stack {
   double cathode_n            = 0.85;
   double cathode_k            = 6.20;
   double cathode_thickness_nm = 120.0;
+  nk_dispersion_table substrate_dispersion_nk;
+  nk_dispersion_table anode_dispersion_nk;
+  nk_dispersion_table cathode_dispersion_nk;
   std::vector<layer_spec> layers; // Layers ordered anode -> cathode
 };
 
@@ -145,7 +202,9 @@ struct dd_config {
   double v_step_v               = 0.2;
   double min_v_step_v           = 0.01;
   double luminous_efficacy_lm_w = 500.0; // Fallback LER when DD runs standalone
+  von_criterion von_mode        = von_criterion::luminance_cd_m2;
   double von_luminance_cd_m2    = 1.0;   // Turn-on criterion [cd/m^2]
+  double von_current_ma_cm2     = 0.2;   // Turn-on criterion [mA/cm^2]
   std::atomic<bool> *cancel_flag = nullptr;
   std::shared_ptr<std::atomic<bool>> cancel_flag_owner;
 
@@ -244,6 +303,7 @@ struct tmm_result {
   std::vector<double> wavelengths_nm;
   std::vector<double> pl_spectrum_norm;
   std::vector<double> el_spectrum_norm;
+  std::vector<double> el_spectrum_normal_norm; // Normal (0 deg, u=0) EL spectrum
   std::vector<double> purcell_factor;
   std::vector<double> eta_out_lambda;
   double mean_purcell_factor    = 1.0;
@@ -257,8 +317,12 @@ struct tmm_result {
   double luminous_efficacy_lm_w =
       0.0; // Exact LER from EL power spectrum & V(lambda)
   double mean_photon_energy_ev = 2.38;
-  double cie_x                 = 0.0;
-  double cie_y                 = 0.0;
+  double cie_x                 = 0.0; // Forward normal (0 deg) CIE x
+  double cie_y                 = 0.0; // Forward normal (0 deg) CIE y
+  double cie_x_normal          = 0.0; // Explicit normal (0 deg, u=0) CIE x
+  double cie_y_normal          = 0.0; // Explicit normal (0 deg, u=0) CIE y
+  double cie_x_hemi            = 0.0; // Hemispherical (2*pi) CIE x
+  double cie_y_hemi            = 0.0; // Hemispherical (2*pi) CIE y
   double elapsed_ms            = 0.0;
 };
 
@@ -328,6 +392,10 @@ struct simulation_result {
   double von_v           = 0.0;
   double cie_x           = 0.0;
   double cie_y           = 0.0;
+  double cie_x_normal    = 0.0;
+  double cie_y_normal    = 0.0;
+  double cie_x_hemi      = 0.0;
+  double cie_y_hemi      = 0.0;
   std::vector<std::string> imputed_fields;
   std::vector<std::string> warnings;
 };
@@ -335,6 +403,8 @@ struct simulation_result {
 struct experimental_target {
   std::string device_label;
   double von_exp_v        = -1.0; // Negative means unspecified
+  von_criterion von_mode  = von_criterion::luminance_cd_m2;
+  double von_threshold    = 1.0;  // [cd/m^2] or [mA/cm^2] according to von_mode
   double eqe_max_exp_pct  = -1.0;
   double eqe_1000_exp_pct = -1.0;
   double cie_x_exp        = -1.0;
@@ -346,6 +416,18 @@ struct experimental_target {
   std::vector<std::pair<double, double>>
       jv_exp_v_ma_cm2; // Optional (V, J) pairs
 };
+
+inline void apply_target_von_criterion(dd_config &cfg,
+                                       const experimental_target &target) noexcept {
+  cfg.von_mode = target.von_mode;
+  if (target.von_threshold > 0.0) {
+    if (target.von_mode == von_criterion::current_ma_cm2) {
+      cfg.von_current_ma_cm2 = target.von_threshold;
+    } else {
+      cfg.von_luminance_cd_m2 = target.von_threshold;
+    }
+  }
+}
 
 struct inversion_config {
   int max_evaluations  = 120;

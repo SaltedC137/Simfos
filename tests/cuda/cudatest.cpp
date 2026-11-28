@@ -594,3 +594,63 @@ TEST_CASE("GPU device-resident vector fill, async memory<T> sync safety, "
     REQUIRE(err_cnt.load() == 0);
   }
 }
+
+TEST_CASE("Dispersive 2D CUDA Optical TMM matches CPU solver across all 5 "
+          "channels, normal (0 deg) CIE, and hemispherical CIE",
+          "[cuda][tmm][dispersion]") {
+  REQUIRE(sim::oled_simulator::has_cuda_backend());
+
+  auto make_linear_tbl = [](double n380, double n780, double k380,
+                            double k780) {
+    sim::nk_dispersion_table tbl{};
+    for (int i = 0; i <= 80; ++i) {
+      const double t   = static_cast<double>(i) / 80.0;
+      const double lam = 380.0 + 5.0 * static_cast<double>(i);
+      tbl.wavelengths_nm.push_back(lam);
+      tbl.n.push_back(n380 * (1.0 - t) + n780 * t);
+      tbl.k.push_back(k380 * (1.0 - t) + k780 * t);
+    }
+    return tbl;
+  };
+
+  auto st                     = make_green_cavity_stack();
+  st.substrate_dispersion_nk  = make_linear_tbl(1.534, 1.511, 0.0, 0.0);
+  st.anode_dispersion_nk      = make_linear_tbl(2.069, 1.624, 0.0145, 0.0052);
+  st.cathode_dispersion_nk    = make_linear_tbl(0.437, 2.654, 4.587, 8.465);
+  st.layers[0].material.dispersion_nk = make_linear_tbl(1.805, 1.648, 0.001, 0.0);
+  st.layers[1].material.dispersion_nk = make_linear_tbl(1.900, 1.720, 0.0, 0.0);
+  st.layers[2].material.dispersion_nk = make_linear_tbl(1.824, 1.702, 0.0, 0.0);
+  st.layers[1].material.fwhm_nm       = 92.0;
+
+  sim::tmm_config cfg_cpu{};
+  cfg_cpu.use_gpu_if_avail = false;
+  sim::tmm_config cfg_gpu  = cfg_cpu;
+  cfg_gpu.use_gpu_if_avail = true;
+
+  sim::optical_tmm_solver tmm;
+  const auto r_cpu = tmm.solve(st, cfg_cpu);
+  const auto r_gpu = tmm.solve(st, cfg_gpu);
+
+  REQUIRE(r_cpu.success);
+  REQUIRE(r_gpu.success);
+  REQUIRE(r_gpu.outcoupling_efficiency ==
+          Approx(r_cpu.outcoupling_efficiency).margin(1e-6));
+  REQUIRE(r_gpu.mean_purcell_factor ==
+          Approx(r_cpu.mean_purcell_factor).margin(1e-6));
+  REQUIRE(r_gpu.substrate_fraction ==
+          Approx(r_cpu.substrate_fraction).margin(1e-6));
+  REQUIRE(r_gpu.waveguide_fraction ==
+          Approx(r_cpu.waveguide_fraction).margin(1e-6));
+  REQUIRE(r_gpu.spp_fraction == Approx(r_cpu.spp_fraction).margin(1e-6));
+  REQUIRE(r_gpu.absorption_fraction ==
+          Approx(r_cpu.absorption_fraction).margin(1e-6));
+  REQUIRE(r_gpu.cie_x_normal == Approx(r_cpu.cie_x_normal).margin(1e-6));
+  REQUIRE(r_gpu.cie_y_normal == Approx(r_cpu.cie_y_normal).margin(1e-6));
+  REQUIRE(r_gpu.cie_x_hemi == Approx(r_cpu.cie_x_hemi).margin(1e-6));
+  REQUIRE(r_gpu.cie_y_hemi == Approx(r_cpu.cie_y_hemi).margin(1e-6));
+
+  const double sum_gpu = r_gpu.air_mode_fraction + r_gpu.substrate_fraction +
+                         r_gpu.waveguide_fraction + r_gpu.spp_fraction +
+                         r_gpu.absorption_fraction;
+  REQUIRE(sum_gpu == Approx(1.0).margin(1e-9));
+}

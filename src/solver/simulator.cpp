@@ -168,8 +168,10 @@ simulation_result oled_simulator::run_full_simulation(
   const double e_ph = std::max(res.optical.mean_photon_energy_ev, 0.5);
   std::vector<double> v_arr;
   std::vector<double> lum_arr;
+  std::vector<double> j_ma_arr;
   v_arr.reserve(res.electrical.iv_curve.size());
   lum_arr.reserve(res.electrical.iv_curve.size());
+  j_ma_arr.reserve(res.electrical.iv_curve.size());
 
   for (auto &pt : res.electrical.iv_curve) {
     if (pt.voltage_v > 0.0 && pt.j_total_ma_cm2 > 0.0) {
@@ -185,14 +187,24 @@ simulation_result oled_simulator::run_full_simulation(
     }
     v_arr.push_back(pt.voltage_v);
     lum_arr.push_back(pt.luminance_cd_m2);
+    j_ma_arr.push_back(pt.j_total_ma_cm2);
   }
-  res.electrical.von_v =
-      utils::log_linear_crossing(v_arr, lum_arr, dd_cfg.von_luminance_cd_m2);
+  if (dd_cfg.von_mode == von_criterion::current_ma_cm2) {
+    res.electrical.von_v =
+        utils::log_linear_crossing(v_arr, j_ma_arr, dd_cfg.von_current_ma_cm2);
+  } else {
+    res.electrical.von_v =
+        utils::log_linear_crossing(v_arr, lum_arr, dd_cfg.von_luminance_cd_m2);
+  }
 
   res.eqe_max_percent = res.exciton.eqe_max * 100.0;
   res.von_v           = res.electrical.von_v;
   res.cie_x           = res.optical.cie_x;
   res.cie_y           = res.optical.cie_y;
+  res.cie_x_normal    = res.optical.cie_x_normal;
+  res.cie_y_normal    = res.optical.cie_y_normal;
+  res.cie_x_hemi      = res.optical.cie_x_hemi;
+  res.cie_y_hemi      = res.optical.cie_y_hemi;
 
   if (!std::isfinite(res.eqe_max_percent) || !std::isfinite(res.cie_x) ||
       !std::isfinite(res.cie_y)) {
@@ -258,6 +270,16 @@ int oled_sim_cuda_tmm_spectrum(int, const double *, const double *,
                                const double *, int, int, int, int, double *,
                                double *, double *, double *, double *,
                                double *) {
+  return -1;
+}
+
+int oled_sim_cuda_tmm_spectrum_dispersive(int, const double *, const double *,
+                                          const double *, int, int,
+                                          const double *, const double *,
+                                          double, double, int, const double *,
+                                          int, int, int, int, double *,
+                                          double *, double *, double *,
+                                          double *, double *, double *) {
   return -1;
 }
 

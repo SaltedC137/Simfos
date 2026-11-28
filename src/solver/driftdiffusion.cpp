@@ -493,7 +493,7 @@ double find_eml_photon_energy_ev(const device_stack &stack) noexcept {
       break;
     }
   }
-  return 1239.841984 / std::clamp(lam_nm, 300.0, 1200.0);
+  return constants::hc_over_q_nm_ev / std::clamp(lam_nm, 300.0, 1200.0);
 }
 
 } // namespace
@@ -731,15 +731,19 @@ dd_result drift_diffusion_solver::solve_jv_curve(const device_stack &stack,
   }
 
   std::vector<double> v_arr;
-  std::vector<double> lum_arr;
+  std::vector<double> metric_arr;
   v_arr.reserve(result.iv_curve.size());
-  lum_arr.reserve(result.iv_curve.size());
+  metric_arr.reserve(result.iv_curve.size());
   for (const auto &pt : result.iv_curve) {
     v_arr.push_back(pt.voltage_v);
-    lum_arr.push_back(pt.luminance_cd_m2);
+    metric_arr.push_back(cfg.von_mode == von_criterion::current_ma_cm2
+                             ? pt.j_total_ma_cm2
+                             : pt.luminance_cd_m2);
   }
-  result.von_v =
-      utils::log_linear_crossing(v_arr, lum_arr, cfg.von_luminance_cd_m2);
+  const double von_thresh = (cfg.von_mode == von_criterion::current_ma_cm2)
+                                ? cfg.von_current_ma_cm2
+                                : cfg.von_luminance_cd_m2;
+  result.von_v = utils::log_linear_crossing(v_arr, metric_arr, von_thresh);
 
   if (result.status == solver_status::converged && result.message.empty()) {
     result.message = "Converged";
